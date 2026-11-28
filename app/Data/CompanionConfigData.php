@@ -4,7 +4,7 @@ namespace App\Data;
 
 readonly class CompanionConfigData
 {
-    public const string DEFAULT_SERVER_URL = 'https://keystone.app';
+    public const string DEFAULT_SERVER_URL = 'https://funwork-app.duckdns.org';
 
     public const string SERVER_ENV_KEY = 'KEYSTONE_SERVER';
 
