@@ -1,0 +1,58 @@
+name: Release PHAR
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, pcntl, phar, posix
+          tools: composer:v2
+
+      - name: Install dependencies (with dev for checks)
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Run Pint
+        run: ./vendor/bin/pint --test
+
+      - name: Run Pest tests
+        run: ./vendor/bin/pest
+
+      - name: Install production dependencies
+        run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
+
+      - name: Build PHAR
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          php keystone-companion app:build keystone-companion --build-version="${VERSION}" --no-interaction
+          chmod +x builds/keystone-companion
+          (cd builds && sha256sum keystone-companion > keystone-companion.sha256)
+
+      - name: Smoke test PHAR
+        run: |
+          php builds/keystone-companion --version
+          KEYSTONE_COMPANION_CONFIG_DIR="$(mktemp -d)" php builds/keystone-companion status
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            builds/keystone-companion \
+            builds/keystone-companion.sha256 \
+            --title "Keystone Companion ${GITHUB_REF_NAME}" \
+            --generate-notes

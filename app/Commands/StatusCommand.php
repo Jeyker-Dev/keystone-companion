@@ -1,0 +1,56 @@
+<?php
+
+namespace App\Commands;
+
+use App\Exceptions\ServerRequestException;
+use App\Exceptions\UnauthorizedDeviceException;
+use App\Services\AgentDetector;
+use App\Services\ConfigStore;
+use App\Services\KeystoneClient;
+use LaravelZero\Framework\Commands\Command;
+
+class StatusCommand extends Command
+{
+    protected $signature = 'status';
+
+    protected $description = 'Show pairing status, server connection, and detected agent CLIs';
+
+    public function handle(
+        ConfigStore $configStore,
+        KeystoneClient $client,
+        AgentDetector $agentDetector,
+    ): int {
+        $config = $configStore->load();
+        $serverUrl = $config?->server ?? $configStore->resolveServerUrl();
+
+        $this->line("Server: {$serverUrl}");
+        $this->line('Paired: '.($config !== null ? 'Yes' : 'No'));
+        $this->line("Config: {$configStore->path()}");
+
+        if ($config !== null) {
+            try {
+                $identity = $client->me($config->server, $config->token);
+                $this->line("Device: {$identity->deviceName}");
+                $this->line("User:   {$identity->userDisplayName}");
+            } catch (UnauthorizedDeviceException $exception) {
+                $this->warn($exception->getMessage());
+            } catch (ServerRequestException $exception) {
+                $this->warn("Connection: Unreachable ({$exception->getMessage()})");
+            }
+        }
+
+        $agents = $agentDetector->detect();
+
+        if ($agents === []) {
+            $this->line('Agents: None detected');
+        } else {
+            $formatted = array_map(
+                static fn ($agent): string => "{$agent->cli->label()} ({$agent->version})",
+                $agents,
+            );
+            $this->line('Agents: '.implode(', ', $formatted));
+        }
+
+        return self::SUCCESS;
+    }
+}

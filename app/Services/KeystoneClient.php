@@ -1,0 +1,294 @@
+<?php
+
+namespace App\Services;
+
+use App\Data\CompanionJobData;
+use App\Data\DetectedAgentData;
+use App\Data\DeviceIdentityData;
+use App\Data\HeartbeatResponseData;
+use App\Data\PairingPollResultData;
+use App\Data\StartedPairingData;
+use App\Enums\PairingStatus;
+use App\Exceptions\JobConflictException;
+use App\Exceptions\JobNotFoundException;
+use App\Exceptions\ServerRequestException;
+use App\Exceptions\UnauthorizedDeviceException;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Factory as HttpFactory;
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\Response;
+
+class KeystoneClient
+{
+    public const int CONNECT_TIMEOUT_SECONDS = 5;
+
+    public const int REQUEST_TIMEOUT_SECONDS = 15;
+
+    public const int DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15;
+
+    public function __construct(
+        private readonly HttpFactory $http,
+    ) {}
+
+    public function startPairing(
+        string $serverUrl,
+        string $deviceName,
+        string $platform,
+        string $version,
+    ): StartedPairingData {
+        $response = $this->send(
+            fn (): Response => $this->baseRequest($serverUrl)->post('/api/companion/pairings', [
+                'name' => $deviceName,
+                'platform' => $platform,
+                'version' => $version,
+            ]),
+            'starting pairing',
+        );
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), 'starting pairing');
+        }
+
+        $body = $response->json();
+
+        if (! is_array($body)
+            || ! is_string($body['user_code'] ?? null)
+            || ! is_string($body['device_code'] ?? null)
+            || ! is_string($body['verification_url'] ?? null)
+        ) {
+            throw ServerRequestException::invalidPayload('starting pairing');
+        }
+
+        return new StartedPairingData(
+            userCode: $body['user_code'],
+            deviceCode: $body['device_code'],
+            verificationUrl: $body['verification_url'],
+            expiresIn: (int) ($body['expires_in'] ?? 600),
+            interval: max(1, (int) ($body['interval'] ?? 5)),
+        );
+    }
+
+    public function pollPairing(string $serverUrl, string $deviceCode): PairingPollResultData
+    {
+        $response = $this->send(
+            fn (): Response => $this->baseRequest($serverUrl)->post('/api/companion/pairings/poll', [
+                'device_code' => $deviceCode,
+            ]),
+            'polling pairing status',
+        );
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), 'polling pairing status');
+        }
+
+        $body = $response->json();
+        $status = is_array($body) && is_string($body['status'] ?? null)
+            ? PairingStatus::tryFrom($body['status'])
+            : null;
+
+        if ($status === null) {
+            throw ServerRequestException::invalidPayload('polling pairing status');
+        }
+
+        return new PairingPollResultData(
+            status: $status,
+            token: is_string($body['token'] ?? null) ? $body['token'] : null,
+            deviceName: is_string($body['device']['name'] ?? null) ? $body['device']['name'] : null,
+        );
+    }
+
+    public function me(string $serverUrl, string $token): DeviceIdentityData
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->get('/api/companion/me'),
+            'checking device status',
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), 'checking device status');
+        }
+
+        $body = $response->json();
+
+        if (! is_array($body) || ! is_array($body['device'] ?? null) || ! is_array($body['user'] ?? null)) {
+            throw ServerRequestException::invalidPayload('checking device status');
+        }
+
+        return new DeviceIdentityData(
+            deviceId: (int) ($body['device']['id'] ?? 0),
+            deviceName: (string) ($body['device']['name'] ?? ''),
+            platform: (string) ($body['device']['platform'] ?? ''),
+            version: (string) ($body['device']['version'] ?? ''),
+            userDisplayName: (string) ($body['user']['display_name'] ?? ''),
+        );
+    }
+
+    /**
+     * @param  list<DetectedAgentData>  $agents
+     */
+    public function heartbeat(
+        string $serverUrl,
+        string $token,
+        string $version,
+        array $agents,
+    ): HeartbeatResponseData {
+        $agentPayloads = array_map(
+            static fn (DetectedAgentData $agent): array => $agent->toPayload(),
+            $agents,
+        );
+
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post('/api/companion/heartbeat', [
+                'companion_version' => $version,
+                'agents' => $agentPayloads,
+            ]),
+            'sending heartbeat',
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), 'sending heartbeat');
+        }
+
+        $body = $response->json();
+
+        if (! is_array($body)) {
+            throw ServerRequestException::invalidPayload('sending heartbeat');
+        }
+
+        $rawJobs = is_array($body['jobs'] ?? null) ? $body['jobs'] : [];
+        $jobs = [];
+
+        foreach ($rawJobs as $rawJob) {
+            if (! is_array($rawJob) || ! isset($rawJob['id'], $rawJob['type'])) {
+                continue;
+            }
+
+            $jobs[] = new CompanionJobData(
+                id: (int) $rawJob['id'],
+                type: (string) $rawJob['type'],
+                payload: is_array($rawJob['payload'] ?? null) ? $rawJob['payload'] : [],
+            );
+        }
+
+        return new HeartbeatResponseData(
+            heartbeatInterval: max(1, (int) ($body['heartbeat_interval'] ?? self::DEFAULT_HEARTBEAT_INTERVAL_SECONDS)),
+            jobs: $jobs,
+        );
+    }
+
+    public function claimJob(string $serverUrl, string $token, int $jobId): CompanionJobData
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/jobs/{$jobId}/claim"),
+            "claiming job #{$jobId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if ($response->status() === 409) {
+            throw JobConflictException::forJob($jobId);
+        }
+
+        if ($response->status() === 404) {
+            throw JobNotFoundException::forJob($jobId);
+        }
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "claiming job #{$jobId}");
+        }
+
+        $job = $response->json('job');
+
+        if (! is_array($job) || ! isset($job['id'], $job['type'])) {
+            throw ServerRequestException::invalidPayload("claiming job #{$jobId}");
+        }
+
+        return new CompanionJobData(
+            id: (int) $job['id'],
+            type: (string) $job['type'],
+            payload: is_array($job['payload'] ?? null) ? $job['payload'] : [],
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $result
+     */
+    public function completeJob(string $serverUrl, string $token, int $jobId, array $result): void
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/jobs/{$jobId}/complete", [
+                'result' => $result,
+            ]),
+            "completing job #{$jobId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "completing job #{$jobId}");
+        }
+    }
+
+    public function failJob(
+        string $serverUrl,
+        string $token,
+        int $jobId,
+        string $reason,
+        ?string $errorCode = null,
+    ): void {
+        $payload = ['reason' => $reason];
+
+        if ($errorCode !== null && $errorCode !== '') {
+            $payload['error_code'] = $errorCode;
+        }
+
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/jobs/{$jobId}/fail", $payload),
+            "failing job #{$jobId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "failing job #{$jobId}");
+        }
+    }
+
+    private function baseRequest(string $serverUrl): PendingRequest
+    {
+        return $this->http
+            ->baseUrl(rtrim($serverUrl, '/'))
+            ->acceptJson()
+            ->asJson()
+            ->connectTimeout(self::CONNECT_TIMEOUT_SECONDS)
+            ->timeout(self::REQUEST_TIMEOUT_SECONDS);
+    }
+
+    private function authenticatedRequest(string $serverUrl, string $token): PendingRequest
+    {
+        return $this->baseRequest($serverUrl)->withToken($token);
+    }
+
+    /**
+     * @param  callable(): Response  $callback
+     */
+    private function send(callable $callback, string $context): Response
+    {
+        try {
+            return $callback();
+        } catch (ConnectionException $exception) {
+            throw ServerRequestException::fromTransport($context, $exception->getMessage());
+        }
+    }
+
+    private function guardAuthResponse(Response $response): void
+    {
+        if ($response->status() === 401) {
+            throw UnauthorizedDeviceException::make();
+        }
+    }
+}
