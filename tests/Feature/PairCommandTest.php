@@ -126,3 +126,25 @@ it('refuses to pair again if already paired unless --force is passed', function 
 
     expect($store->load()?->token)->toBe('kc_replacement_token');
 });
+
+it('keeps polling after a transient network error and still completes pairing', function (): void {
+    Http::fake([
+        'https://keystone.test/api/companion/pairings' => Http::response([
+            'user_code' => 'KQ7MX4PD',
+            'device_code' => 'secret-device-code-abc',
+            'verification_url' => 'https://keystone.test/companion/pair',
+            'expires_in' => 600,
+            'interval' => 5,
+        ], 201),
+        'https://keystone.test/api/companion/pairings/poll' => Http::sequence()
+            ->pushFailedConnection()
+            ->push(['status' => 'approved', 'token' => 'kc_transient_retry_token_123', 'device_name' => 'thinkpad'], 200),
+    ]);
+
+    $this->artisan('pair', ['--server' => 'https://keystone.test'])
+        ->expectsOutputToContain('Keystone is unreachable, retrying')
+        ->expectsOutputToContain('Paired successfully')
+        ->assertExitCode(0);
+
+    expect(file_exists($this->configDir.'/config.json'))->toBeTrue();
+});

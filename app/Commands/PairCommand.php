@@ -6,6 +6,7 @@ use App\Contracts\Sleeper;
 use App\Data\CompanionConfigData;
 use App\Enums\PairingStatus;
 use App\Exceptions\CompanionException;
+use App\Exceptions\ServerRequestException;
 use App\Services\CompanionVersion;
 use App\Services\ConfigStore;
 use App\Services\KeystoneClient;
@@ -68,6 +69,17 @@ class PairCommand extends Command
         for ($attempt = 0; $attempt < $maxAttempts; $attempt++) {
             try {
                 $poll = $client->pollPairing($serverUrl, $started->deviceCode);
+            } catch (ServerRequestException $exception) {
+                if (! $exception->isTransient()) {
+                    $this->error($exception->getMessage());
+
+                    return self::FAILURE;
+                }
+
+                $this->warn('Keystone is unreachable, retrying...');
+                $sleeper->sleep($started->interval);
+
+                continue;
             } catch (CompanionException $exception) {
                 $this->error($exception->getMessage());
 
