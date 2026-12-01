@@ -96,6 +96,7 @@ class PairCommand extends Command
                 $configStore->save(new CompanionConfigData(
                     server: $serverUrl,
                     token: $poll->token,
+                    links: $existing?->links ?? [],
                 ));
 
                 $pairedName = $poll->deviceName ?? $deviceName;

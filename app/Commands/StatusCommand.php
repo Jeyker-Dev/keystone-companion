@@ -51,6 +51,17 @@ class StatusCommand extends Command
             $this->line('Agents: '.implode(', ', $formatted));
         }
 
+        $links = $config?->links ?? [];
+
+        if ($links === []) {
+            $this->line('Links:  None');
+        } else {
+            $this->line('Links:');
+            foreach ($links as $projectId => $path) {
+                $this->line("  #{$projectId} -> {$path}");
+            }
+        }
+
         return self::SUCCESS;
     }
 }

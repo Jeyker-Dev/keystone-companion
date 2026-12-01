@@ -127,12 +127,14 @@ class KeystoneClient
 
     /**
      * @param  list<DetectedAgentData>  $agents
+     * @param  list<int>  $linkedProjectIds
      */
     public function heartbeat(
         string $serverUrl,
         string $token,
         string $version,
         array $agents,
+        array $linkedProjectIds = [],
     ): HeartbeatResponseData {
         $agentPayloads = array_map(
             static fn (DetectedAgentData $agent): array => $agent->toPayload(),
@@ -143,6 +145,7 @@ class KeystoneClient
             fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post('/api/companion/heartbeat', [
                 'companion_version' => $version,
                 'agents' => $agentPayloads,
+                'linked_project_ids' => array_values($linkedProjectIds),
             ]),
             'sending heartbeat',
         );

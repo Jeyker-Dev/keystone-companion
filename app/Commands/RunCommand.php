@@ -64,7 +64,13 @@ class RunCommand extends Command
 
             try {
                 $agents = $agentDetector->detect();
-                $heartbeat = $client->heartbeat($config->server, $config->token, $version, $agents);
+                $heartbeat = $client->heartbeat(
+                    $config->server,
+                    $config->token,
+                    $version,
+                    $agents,
+                    $config->linkedProjectIds(),
+                );
 
                 $consecutiveErrors = 0;
                 $interval = $heartbeat->heartbeatInterval;
