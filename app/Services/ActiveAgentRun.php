@@ -463,6 +463,12 @@ class ActiveAgentRun
         $this->cancelling = true;
         $this->cancelRequestedAt = $now;
 
+        if ($this->sessionId !== null) {
+            $this->acp->sendNotification('session/cancel', [
+                'sessionId' => $this->sessionId,
+            ]);
+        }
+
         foreach ($this->pendingPermissions as $pending) {
             $this->acp->sendResponse($pending['rpcId'], [
                 'outcome' => ['outcome' => 'cancelled'],
@@ -470,12 +476,6 @@ class ActiveAgentRun
         }
 
         $this->pendingPermissions = [];
-
-        if ($this->sessionId !== null) {
-            $this->acp->sendNotification('session/cancel', [
-                'sessionId' => $this->sessionId,
-            ]);
-        }
     }
 
     /**

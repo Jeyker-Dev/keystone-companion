@@ -281,7 +281,7 @@ while (($line = fgets(STDIN)) !== false) {
             continue;
         }
 
-        if ($scenario === 'slow_cancel') {
+        if ($scenario === 'slow_cancel' || $scenario === 'hang_on_cancel') {
             $pendingPermissionPromptId = $id;
             $send([
                 'jsonrpc' => '2.0',
@@ -303,7 +303,10 @@ while (($line = fgets(STDIN)) !== false) {
         }
 
         if (is_string($worktreeFile) && $worktreeFile !== '') {
-            file_put_contents(getcwd().DIRECTORY_SEPARATOR.$worktreeFile, "changed by agent\n");
+            $contents = $scenario === 'large_diff'
+                ? str_repeat("generated line of code for large diff\n", 9000)
+                : "changed by agent\n";
+            file_put_contents(getcwd().DIRECTORY_SEPARATOR.$worktreeFile, $contents);
         }
 
         $send([
@@ -341,6 +344,11 @@ while (($line = fgets(STDIN)) !== false) {
             ]);
             $pendingPermissionPromptId = null;
             exit(0);
+        }
+
+        if ($scenario === 'hang_on_cancel') {
+            // Intentionally ignore session/cancel to exercise the 10s grace timeout.
+            continue;
         }
     }
 }
