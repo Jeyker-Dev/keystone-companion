@@ -13,7 +13,10 @@ final class ServerRequestException extends CompanionException
 
     public static function fromStatus(int $status, string $context): self
     {
-        return new self("Keystone server returned HTTP {$status} while {$context}.");
+        $exception = new self("Keystone server returned HTTP {$status} while {$context}.");
+        $exception->transient = $status >= 500 || $status === 429;
+
+        return $exception;
     }
 
     public static function fromTransport(string $context, string $reason): self

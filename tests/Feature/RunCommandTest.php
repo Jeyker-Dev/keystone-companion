@@ -1,10 +1,12 @@
 <?php
 
+use App\Contracts\Clock;
 use App\Contracts\Sleeper;
 use App\Data\CompanionConfigData;
 use App\Enums\AgentCli;
 use App\Services\AgentDetector;
 use App\Services\ConfigStore;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 
@@ -18,14 +20,48 @@ beforeEach(function (): void {
     $this->app->instance(ConfigStore::class, $store);
     $this->app->instance(AgentDetector::class, new AgentDetector($this->fakeBinDir));
 
-    $this->sleeper = new class implements Sleeper
+    $clock = new class implements Clock
+    {
+        public CarbonImmutable $current;
+
+        public function __construct()
+        {
+            $this->current = CarbonImmutable::parse('2026-11-30 20:00:00');
+        }
+
+        public function now(): CarbonImmutable
+        {
+            return $this->current;
+        }
+
+        public function advanceSeconds(int $seconds): void
+        {
+            $this->current = $this->current->addSeconds($seconds);
+        }
+
+        public function advanceMilliseconds(int $milliseconds): void
+        {
+            $this->current = $this->current->addMilliseconds($milliseconds);
+        }
+    };
+    $this->app->instance(Clock::class, $clock);
+
+    $this->sleeper = new class($clock) implements Sleeper
     {
         /** @var list<int> */
         public array $sleptSeconds = [];
 
+        public function __construct(private readonly object $clock) {}
+
         public function sleep(int $seconds, ?callable $shouldStop = null): void
         {
             $this->sleptSeconds[] = $seconds;
+            $this->clock->advanceSeconds($seconds);
+        }
+
+        public function sleepMilliseconds(int $milliseconds, ?callable $shouldStop = null): void
+        {
+            $this->clock->advanceMilliseconds($milliseconds);
         }
     };
     $this->app->instance(Sleeper::class, $this->sleeper);

@@ -19,6 +19,8 @@ beforeEach(function (): void {
         {
             $this->sleptSeconds[] = $seconds;
         }
+
+        public function sleepMilliseconds(int $milliseconds, ?callable $shouldStop = null): void {}
     });
 });
 

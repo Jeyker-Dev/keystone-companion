@@ -30,7 +30,7 @@ enum AgentCli: string
             self::ClaudeCode => ['claude'],
             self::Codex => ['codex'],
             self::GeminiCli => ['gemini'],
-            self::Antigravity => ['antigravity', 'agy'],
+            self::Antigravity => ['agy', 'antigravity'],
         };
     }
 }

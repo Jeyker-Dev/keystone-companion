@@ -2,11 +2,14 @@
 
 namespace App\Services;
 
+use App\Data\AgentRunDetailData;
 use App\Data\CompanionJobData;
 use App\Data\DetectedAgentData;
 use App\Data\DeviceIdentityData;
 use App\Data\HeartbeatResponseData;
 use App\Data\PairingPollResultData;
+use App\Data\RunDecisionsData;
+use App\Data\RunPermissionDecisionData;
 use App\Data\StartedPairingData;
 use App\Enums\PairingStatus;
 use App\Exceptions\JobConflictException;
@@ -127,12 +130,14 @@ class KeystoneClient
 
     /**
      * @param  list<DetectedAgentData>  $agents
+     * @param  list<int>  $linkedProjectIds
      */
     public function heartbeat(
         string $serverUrl,
         string $token,
         string $version,
         array $agents,
+        array $linkedProjectIds = [],
     ): HeartbeatResponseData {
         $agentPayloads = array_map(
             static fn (DetectedAgentData $agent): array => $agent->toPayload(),
@@ -143,6 +148,7 @@ class KeystoneClient
             fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post('/api/companion/heartbeat', [
                 'companion_version' => $version,
                 'agents' => $agentPayloads,
+                'linked_project_ids' => array_values($linkedProjectIds),
             ]),
             'sending heartbeat',
         );
@@ -255,6 +261,155 @@ class KeystoneClient
 
         if (! $response->successful()) {
             throw ServerRequestException::fromStatus($response->status(), "failing job #{$jobId}");
+        }
+    }
+
+    public function getRun(string $serverUrl, string $token, int $runId): AgentRunDetailData
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->get("/api/companion/runs/{$runId}"),
+            "fetching agent run #{$runId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if ($response->status() === 404) {
+            throw JobNotFoundException::forJob($runId);
+        }
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "fetching agent run #{$runId}");
+        }
+
+        $run = $response->json('run');
+
+        if (! is_array($run)
+            || ! isset($run['id'], $run['agent'], $run['project_id'], $run['branch_name'], $run['prompt'])
+        ) {
+            throw ServerRequestException::invalidPayload("fetching agent run #{$runId}");
+        }
+
+        return new AgentRunDetailData(
+            id: (int) $run['id'],
+            agent: (string) $run['agent'],
+            status: (string) ($run['status'] ?? 'pending'),
+            projectId: (int) $run['project_id'],
+            branchName: (string) $run['branch_name'],
+            prompt: (string) $run['prompt'],
+        );
+    }
+
+    /**
+     * @param  list<array{sequence: int, type: string, payload: array<string, mixed>}>  $events
+     */
+    public function appendRunEvents(string $serverUrl, string $token, int $runId, array $events): void
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/runs/{$runId}/events", [
+                'events' => $events,
+            ]),
+            "appending events for run #{$runId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "appending events for run #{$runId}");
+        }
+    }
+
+    /**
+     * @param  list<array{optionId: string, name: string, kind: string}>  $options
+     */
+    public function reportRunPermission(
+        string $serverUrl,
+        string $token,
+        int $runId,
+        string $acpRequestId,
+        string $title,
+        string $kind,
+        array $options,
+    ): int {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/runs/{$runId}/permissions", [
+                'acp_request_id' => $acpRequestId,
+                'title' => $title,
+                'kind' => $kind,
+                'options' => $options,
+            ]),
+            "reporting permission for run #{$runId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "reporting permission for run #{$runId}");
+        }
+
+        $permissionId = $response->json('permission.id');
+
+        if (! is_numeric($permissionId)) {
+            throw ServerRequestException::invalidPayload("reporting permission for run #{$runId}");
+        }
+
+        return (int) $permissionId;
+    }
+
+    public function fetchRunDecisions(string $serverUrl, string $token, int $runId): RunDecisionsData
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->get("/api/companion/runs/{$runId}/permissions/decisions"),
+            "polling decisions for run #{$runId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "polling decisions for run #{$runId}");
+        }
+
+        $body = $response->json();
+
+        if (! is_array($body)) {
+            throw ServerRequestException::invalidPayload("polling decisions for run #{$runId}");
+        }
+
+        $decisions = [];
+        $rawDecisions = is_array($body['decisions'] ?? null) ? $body['decisions'] : [];
+
+        foreach ($rawDecisions as $raw) {
+            if (! is_array($raw) || ! isset($raw['id'], $raw['acp_request_id'], $raw['status'])) {
+                continue;
+            }
+
+            $decisions[] = new RunPermissionDecisionData(
+                id: (int) $raw['id'],
+                acpRequestId: (string) $raw['acp_request_id'],
+                status: (string) $raw['status'],
+                chosenOptionId: is_string($raw['chosen_option_id'] ?? null) ? $raw['chosen_option_id'] : null,
+            );
+        }
+
+        return new RunDecisionsData(
+            cancelRequested: (bool) ($body['cancel_requested'] ?? false),
+            decisions: $decisions,
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     */
+    public function finishRun(string $serverUrl, string $token, int $runId, array $payload): void
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/runs/{$runId}/finish", $payload),
+            "finishing agent run #{$runId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "finishing agent run #{$runId}");
         }
     }
 

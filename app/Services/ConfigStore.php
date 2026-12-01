@@ -17,6 +17,7 @@ class ConfigStore
 
     public function __construct(
         private readonly ?string $directoryOverride = null,
+        private readonly ?string $dataDirectoryOverride = null,
     ) {}
 
     public function directory(): string
@@ -34,6 +35,24 @@ class ConfigStore
             'Windows' => $this->windowsConfigDir(),
             'Darwin' => $this->homeDir().'/Library/Application Support/'.self::APP_DIR_NAME,
             default => $this->linuxConfigDir(),
+        };
+    }
+
+    public function dataDirectory(): string
+    {
+        if ($this->dataDirectoryOverride !== null && trim($this->dataDirectoryOverride) !== '') {
+            return rtrim($this->dataDirectoryOverride, DIRECTORY_SEPARATOR);
+        }
+
+        $envDir = getenv(CompanionConfigData::DATA_DIR_ENV_KEY);
+        if (is_string($envDir) && trim($envDir) !== '') {
+            return rtrim(trim($envDir), DIRECTORY_SEPARATOR);
+        }
+
+        return match (PHP_OS_FAMILY) {
+            'Windows' => $this->windowsDataDir(),
+            'Darwin' => $this->homeDir().'/Library/Application Support/'.self::APP_DIR_NAME,
+            default => $this->linuxDataDir(),
         };
     }
 
@@ -86,9 +105,23 @@ class ConfigStore
             throw CorruptedConfigException::forPath($path);
         }
 
+        $links = [];
+        $rawLinks = $decoded['links'] ?? [];
+
+        if (is_array($rawLinks)) {
+            foreach ($rawLinks as $projectId => $repoPath) {
+                if ((is_int($projectId) || ctype_digit((string) $projectId)) && (int) $projectId > 0 && is_string($repoPath) && trim($repoPath) !== '') {
+                    $links[(int) $projectId] = trim($repoPath);
+                }
+            }
+        }
+
+        ksort($links);
+
         return new CompanionConfigData(
             server: rtrim(trim($server), '/'),
             token: trim($token),
+            links: $links,
         );
     }
 
@@ -104,10 +137,22 @@ class ConfigStore
             chmod($dir, self::DIR_PERMISSIONS);
         }
 
-        $encoded = json_encode([
+        $serializedLinks = [];
+
+        foreach ($config->links as $projectId => $repoPath) {
+            $serializedLinks[(string) $projectId] = $repoPath;
+        }
+
+        $payload = [
             'server' => rtrim($config->server, '/'),
             'token' => $config->token,
-        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR).PHP_EOL;
+        ];
+
+        if ($serializedLinks !== []) {
+            $payload['links'] = $serializedLinks;
+        }
+
+        $encoded = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR).PHP_EOL;
 
         $tempPath = $dir.DIRECTORY_SEPARATOR.'.config.json.tmp.'.bin2hex(random_bytes(8));
 
@@ -160,6 +205,17 @@ class ConfigStore
         return $this->homeDir().'/.config/'.self::APP_DIR_NAME;
     }
 
+    private function linuxDataDir(): string
+    {
+        $xdg = getenv('XDG_DATA_HOME');
+
+        if (is_string($xdg) && trim($xdg) !== '') {
+            return rtrim(trim($xdg), '/').'/'.self::APP_DIR_NAME;
+        }
+
+        return $this->homeDir().'/.local/share/'.self::APP_DIR_NAME;
+    }
+
     private function windowsConfigDir(): string
     {
         $appData = getenv('APPDATA');
@@ -169,6 +225,17 @@ class ConfigStore
         }
 
         return $this->homeDir().DIRECTORY_SEPARATOR.'AppData'.DIRECTORY_SEPARATOR.'Roaming'.DIRECTORY_SEPARATOR.self::APP_DIR_NAME;
+    }
+
+    private function windowsDataDir(): string
+    {
+        $localAppData = getenv('LOCALAPPDATA');
+
+        if (is_string($localAppData) && trim($localAppData) !== '') {
+            return rtrim(trim($localAppData), '\\/').DIRECTORY_SEPARATOR.self::APP_DIR_NAME;
+        }
+
+        return $this->windowsConfigDir();
     }
 
     private function homeDir(): string

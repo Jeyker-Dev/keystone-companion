@@ -39,6 +39,21 @@ class AgentDetector
         return $detected;
     }
 
+    public function findBinary(AgentCli $cli): ?string
+    {
+        $searchPath = $this->resolveSearchPath();
+
+        foreach ($cli->candidateBinaries() as $binaryName) {
+            $executablePath = $this->findExecutableInPath($binaryName, $searchPath);
+
+            if ($executablePath !== null) {
+                return $executablePath;
+            }
+        }
+
+        return null;
+    }
+
     private function detectCliVersion(AgentCli $cli, string $searchPath): ?string
     {
         foreach ($cli->candidateBinaries() as $binaryName) {
