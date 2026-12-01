@@ -22,4 +22,19 @@ class SystemSleeper implements Sleeper
             sleep(1);
         }
     }
+
+    public function sleepMilliseconds(int $milliseconds, ?callable $shouldStop = null): void
+    {
+        if (function_exists('pcntl_signal_dispatch')) {
+            pcntl_signal_dispatch();
+        }
+
+        if ($shouldStop !== null && $shouldStop()) {
+            return;
+        }
+
+        if ($milliseconds > 0) {
+            usleep($milliseconds * 1000);
+        }
+    }
 }

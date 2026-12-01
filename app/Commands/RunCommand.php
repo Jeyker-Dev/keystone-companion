@@ -2,13 +2,18 @@
 
 namespace App\Commands;
 
+use App\Contracts\Clock;
 use App\Contracts\Sleeper;
+use App\Data\CompanionConfigData;
 use App\Data\CompanionJobData;
+use App\Enums\JobType;
 use App\Exceptions\JobConflictException;
 use App\Exceptions\JobNotFoundException;
 use App\Exceptions\ServerRequestException;
 use App\Exceptions\UnauthorizedDeviceException;
+use App\Services\ActiveAgentRun;
 use App\Services\AgentDetector;
+use App\Services\AgentRunStarter;
 use App\Services\CompanionVersion;
 use App\Services\ConfigStore;
 use App\Services\JobRunner;
@@ -17,12 +22,16 @@ use LaravelZero\Framework\Commands\Command;
 
 class RunCommand extends Command
 {
+    public const int ACTIVE_POLL_INTERVAL_SECONDS = 2;
+
+    public const int ACTIVE_PUMP_INTERVAL_MILLISECONDS = 100;
+
     private const int BASE_BACKOFF_SECONDS = 5;
 
     private const int MAX_BACKOFF_SECONDS = 60;
 
     protected $signature = 'run
-        {--max-cycles= : Stop after N heartbeat cycles}';
+        {--max-cycles= : Stop after N heartbeat cycles once idle}';
 
     protected $description = 'Run the companion heartbeat and job polling loop';
 
@@ -33,7 +42,9 @@ class RunCommand extends Command
         KeystoneClient $client,
         AgentDetector $agentDetector,
         JobRunner $jobRunner,
+        AgentRunStarter $agentRunStarter,
         Sleeper $sleeper,
+        Clock $clock,
     ): int {
         $config = $configStore->load();
 
@@ -52,52 +63,119 @@ class RunCommand extends Command
             : null;
 
         $version = CompanionVersion::current();
-        $interval = KeystoneClient::DEFAULT_HEARTBEAT_INTERVAL_SECONDS;
+        $heartbeatInterval = KeystoneClient::DEFAULT_HEARTBEAT_INTERVAL_SECONDS;
         $consecutiveErrors = 0;
-        $cycles = 0;
+        $heartbeatCycles = 0;
+
+        $activeRun = null;
+        $nextHeartbeatAt = $clock->now();
+        $nextActivePollAt = $clock->now();
 
         $this->info("Keystone Companion v{$version} connected to {$config->server}. Press Ctrl+C to stop.");
 
-        while (! $this->shouldStop) {
-            $cycles++;
-            $sleepSeconds = $interval;
+        while (true) {
+            $now = $clock->now();
 
-            try {
-                $agents = $agentDetector->detect();
-                $heartbeat = $client->heartbeat(
-                    $config->server,
-                    $config->token,
-                    $version,
-                    $agents,
-                    $config->linkedProjectIds(),
-                );
-
-                $consecutiveErrors = 0;
-                $interval = $heartbeat->heartbeatInterval;
-                $sleepSeconds = $interval;
-
-                foreach ($heartbeat->jobs as $pendingJob) {
-                    if ($this->shouldStop) {
-                        break;
-                    }
-
-                    $this->handlePendingJob($client, $jobRunner, $config->server, $config->token, $pendingJob, $version);
+            if ($this->shouldStop) {
+                if ($activeRun instanceof ActiveAgentRun) {
+                    $activeRun->cancelGracefully();
+                } else {
+                    break;
                 }
-            } catch (UnauthorizedDeviceException $exception) {
-                $this->error($exception->getMessage());
-
-                return self::FAILURE;
-            } catch (ServerRequestException $exception) {
-                $consecutiveErrors++;
-                $sleepSeconds = $this->backoffSeconds($consecutiveErrors);
-                $this->warn("Connection issue ({$exception->getMessage()}). Retrying in {$sleepSeconds}s...");
             }
 
-            if ($this->shouldStop || ($maxCycles !== null && $cycles >= $maxCycles)) {
+            if ($activeRun instanceof ActiveAgentRun) {
+                try {
+                    $activeRun->pump($config->server, $config->token);
+
+                    if ($now->gte($nextActivePollAt)) {
+                        $activeRun->flushEvents($config->server, $config->token);
+                        $activeRun->pollDecisionsAndTimeouts($config->server, $config->token);
+                        $nextActivePollAt = $clock->now()->addSeconds(self::ACTIVE_POLL_INTERVAL_SECONDS);
+                    }
+
+                    if ($activeRun->isFinished()) {
+                        $summary = $activeRun->finishAndReport($config->server, $config->token);
+                        $this->reportRunOutcome($activeRun->runId, $summary);
+                        $activeRun = null;
+
+                        if ($this->shouldStop) {
+                            break;
+                        }
+                    }
+                } catch (UnauthorizedDeviceException $exception) {
+                    $activeRun->cancelGracefully();
+                    $this->error($exception->getMessage());
+
+                    return self::FAILURE;
+                } catch (ServerRequestException $exception) {
+                    $this->warn("Active run sync issue ({$exception->getMessage()}).");
+                }
+            }
+
+            $now = $clock->now();
+            $sleepSeconds = $heartbeatInterval;
+
+            if ($now->gte($nextHeartbeatAt)) {
+                $heartbeatCycles++;
+                $config = $configStore->load() ?? $config;
+
+                try {
+                    $agents = $agentDetector->detect();
+                    $heartbeat = $client->heartbeat(
+                        $config->server,
+                        $config->token,
+                        $version,
+                        $agents,
+                        $config->linkedProjectIds(),
+                    );
+
+                    $consecutiveErrors = 0;
+                    $heartbeatInterval = $heartbeat->heartbeatInterval;
+                    $sleepSeconds = $heartbeatInterval;
+                    $nextHeartbeatAt = $clock->now()->addSeconds($heartbeatInterval);
+
+                    foreach ($heartbeat->jobs as $pendingJob) {
+                        if ($this->shouldStop) {
+                            break;
+                        }
+
+                        if ($pendingJob->type === JobType::AgentRun->value) {
+                            if ($activeRun !== null) {
+                                continue;
+                            }
+
+                            $activeRun = $this->startAgentRunJob($client, $agentRunStarter, $config, $pendingJob);
+                            if ($activeRun !== null) {
+                                $nextActivePollAt = $clock->now();
+                            }
+
+                            continue;
+                        }
+
+                        $this->handleSyncJob($client, $jobRunner, $config->server, $config->token, $pendingJob, $version);
+                    }
+                } catch (UnauthorizedDeviceException $exception) {
+                    $this->error($exception->getMessage());
+
+                    return self::FAILURE;
+                } catch (ServerRequestException $exception) {
+                    $consecutiveErrors++;
+                    $sleepSeconds = $this->backoffSeconds($consecutiveErrors);
+                    $nextHeartbeatAt = $clock->now()->addSeconds($sleepSeconds);
+                    $this->warn("Connection issue ({$exception->getMessage()}). Retrying in {$sleepSeconds}s...");
+                }
+            }
+
+            if ($activeRun === null && ($this->shouldStop || ($maxCycles !== null && $heartbeatCycles >= $maxCycles))) {
                 break;
             }
 
-            $sleeper->sleep($sleepSeconds, fn (): bool => $this->shouldStop);
+            if ($activeRun !== null) {
+                $sleeper->sleepMilliseconds(self::ACTIVE_PUMP_INTERVAL_MILLISECONDS, fn (): bool => $this->shouldStop);
+            } else {
+                $sleeper->sleep($sleepSeconds, fn (): bool => $this->shouldStop);
+            }
         }
 
         $this->info('Keystone Companion stopped.');
@@ -105,7 +183,36 @@ class RunCommand extends Command
         return self::SUCCESS;
     }
 
-    private function handlePendingJob(
+    private function startAgentRunJob(
+        KeystoneClient $client,
+        AgentRunStarter $starter,
+        CompanionConfigData $config,
+        CompanionJobData $pendingJob,
+    ): ?ActiveAgentRun {
+        try {
+            $claimedJob = $client->claimJob($config->server, $config->token, $pendingJob->id);
+        } catch (JobConflictException|JobNotFoundException) {
+            return null;
+        } catch (ServerRequestException $exception) {
+            $this->warn("Failed to claim job #{$pendingJob->id}: {$exception->getMessage()}");
+
+            return null;
+        }
+
+        $activeRun = $starter->start($config, $claimedJob);
+
+        if ($activeRun === null) {
+            $this->warn("Agent run job #{$claimedJob->id} failed before launch.");
+
+            return null;
+        }
+
+        $this->line("Started agent run #{$activeRun->runId} on branch {$activeRun->branchName} ({$activeRun->worktreeDir}).");
+
+        return $activeRun;
+    }
+
+    private function handleSyncJob(
         KeystoneClient $client,
         JobRunner $jobRunner,
         string $serverUrl,
@@ -134,6 +241,23 @@ class RunCommand extends Command
         } catch (ServerRequestException $exception) {
             $this->warn("Failed to report result for job #{$claimedJob->id}: {$exception->getMessage()}");
         }
+    }
+
+    /**
+     * @param  array{status: string, branch: string, worktree: string, failure_reason: ?string}  $summary
+     */
+    private function reportRunOutcome(int $runId, array $summary): void
+    {
+        if ($summary['status'] === 'completed') {
+            $this->info("Agent run #{$runId} completed.");
+        } elseif ($summary['status'] === 'cancelled') {
+            $this->warn("Agent run #{$runId} cancelled.");
+        } else {
+            $this->error("Agent run #{$runId} failed: ".($summary['failure_reason'] ?? 'unknown error'));
+        }
+
+        $this->line("  Branch:   {$summary['branch']}");
+        $this->line("  Worktree: {$summary['worktree']}");
     }
 
     private function backoffSeconds(int $consecutiveErrors): int
