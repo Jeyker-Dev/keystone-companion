@@ -6,15 +6,23 @@ final class ServerRequestException extends CompanionException
 {
     private bool $transient = false;
 
+    private ?int $statusCode = null;
+
     public function isTransient(): bool
     {
         return $this->transient;
+    }
+
+    public function statusCode(): ?int
+    {
+        return $this->statusCode;
     }
 
     public static function fromStatus(int $status, string $context): self
     {
         $exception = new self("Keystone server returned HTTP {$status} while {$context}.");
         $exception->transient = $status >= 500 || $status === 429;
+        $exception->statusCode = $status;
 
         return $exception;
     }

@@ -76,6 +76,11 @@ class AcpSessionLifecycle
         $this->phase = self::PHASE_FINISHED;
     }
 
+    public function sendFollowUpPrompt(string $prompt): void
+    {
+        $this->sendPromptText($prompt);
+    }
+
     public function sendCancel(): void
     {
         if ($this->sessionId === null) {
@@ -224,11 +229,16 @@ class AcpSessionLifecycle
 
     private function sendPrompt(): void
     {
+        $this->sendPromptText($this->prompt);
+    }
+
+    private function sendPromptText(string $prompt): void
+    {
         $this->phase = self::PHASE_PROMPTING;
         $this->pendingRequestId = $this->acp->sendRequest('session/prompt', [
             'sessionId' => $this->sessionId,
             'prompt' => [
-                ['type' => 'text', 'text' => $this->prompt],
+                ['type' => 'text', 'text' => $prompt],
             ],
         ]);
     }

@@ -389,10 +389,11 @@ class RunCommand extends Command
         Clock $clock,
         ?WarmAskSession &$warmAskSession,
     ): ?ActiveAgentAsk {
-        $activeAsk->pump();
+        $activeAsk->pump($config->server, $config->token);
 
         if ($now->gte($nextAskPollAt)) {
             $activeAsk->flushChunks($config->server, $config->token);
+            $activeAsk->pollDecisionsAndTimeouts($config->server, $config->token);
             $nextAskPollAt = $clock->now()->addSeconds(self::ACTIVE_POLL_INTERVAL_SECONDS);
         }
 
@@ -528,6 +529,12 @@ class RunCommand extends Command
             $fileCount = count($summary['files_read']);
             $label = $fileCount === 1 ? 'file' : 'files';
             $this->info("Ask #{$messageId} completed (read {$fileCount} {$label}).");
+
+            return;
+        }
+
+        if ($summary['status'] === 'cancelled') {
+            $this->warn("Ask #{$messageId} cancelled.");
 
             return;
         }

@@ -8,11 +8,14 @@ use App\Services\Acp\AcpClient;
 use App\Services\Acp\AcpPermissionOptions;
 use App\Services\Acp\AcpSessionLifecycle;
 use App\Services\Acp\AgentEventMapper;
+use App\Services\Acp\AskToolUsageTracker;
 use Carbon\CarbonImmutable;
 
 class ActiveAgentAsk
 {
     public const int TIMEOUT_SECONDS = 300;
+
+    public const int DECISION_TIMEOUT_SECONDS = 300;
 
     public const int CANCEL_GRACE_SECONDS = 5;
 
@@ -30,15 +33,23 @@ class ActiveAgentAsk
 
     public const string TIMEOUT_FAILURE_REASON = 'The local agent timed out before finishing the reply.';
 
+    public const string EMPTY_ANSWER_FOLLOWUP_PROMPT = 'Shell commands and tools were not available. Using only what you have already read (and more file reads if needed), write your answer to the question now.';
+
+    public const string EMPTY_ANSWER_FAILURE_REASON = 'The agent ended without an answer.';
+
     public const string REQUIRED_MODE_ID = 'plan';
 
     private readonly AcpSessionLifecycle $lifecycle;
+
+    private readonly AskToolUsageTracker $toolTracker;
 
     private readonly string $realRepoPath;
 
     private readonly CarbonImmutable $startedAt;
 
     private readonly CarbonImmutable $setupStartedAt;
+
+    private CarbonImmutable $lastActivityAt;
 
     private ?CarbonImmutable $promptSentAt = null;
 
@@ -52,7 +63,33 @@ class ActiveAgentAsk
     /** @var list<string> */
     private array $filesRead = [];
 
+    /**
+     * @var array<string, array{
+     *     rpcId: int|string,
+     *     toolCall: array<string, mixed>,
+     *     options: list<array{optionId: string, name: string, kind: string}>,
+     *     requestedAt: CarbonImmutable,
+     * }>
+     */
+    private array $pendingPermissions = [];
+
+    /**
+     * @var array<string, array{
+     *     rpcId: int|string,
+     *     title: string,
+     *     kind: string,
+     *     options: list<array{optionId: string, name: string, kind: string}>,
+     * }>
+     */
+    private array $unreportedPermissions = [];
+
     private bool $cancelling = false;
+
+    private bool $serverCancelled = false;
+
+    private bool $hasAnswerText = false;
+
+    private bool $emptyAnswerRetrySent = false;
 
     private bool $timedOut = false;
 
@@ -91,6 +128,8 @@ class ActiveAgentAsk
         $this->realRepoPath = $resolvedRepo !== false ? $resolvedRepo : $repoPath;
         $this->startedAt = $clock->now();
         $this->setupStartedAt = $setupStartedAt ?? $this->startedAt;
+        $this->lastActivityAt = $this->startedAt;
+        $this->toolTracker = new AskToolUsageTracker;
         $this->lifecycle = new AcpSessionLifecycle(
             acp: $acp,
             workingDirectory: $repoPath,
@@ -115,7 +154,7 @@ class ActiveAgentAsk
         return $this->lifecycle->isFinished();
     }
 
-    public function pump(): void
+    public function pump(string $serverUrl, string $token): void
     {
         if ($this->isFinished()) {
             return;
@@ -123,13 +162,16 @@ class ActiveAgentAsk
 
         $now = $this->clock->now();
 
-        if (! $this->cancelling && $this->startedAt->diffInSeconds($now) >= self::TIMEOUT_SECONDS) {
+        if (! $this->cancelling && $this->pendingPermissions === [] && $this->lastActivityAt->diffInSeconds($now) >= self::TIMEOUT_SECONDS) {
             $this->beginTermination($now, self::TIMEOUT_FAILURE_REASON, timedOut: true);
         }
 
         if ($this->cancelling && $this->cancelRequestedAt !== null && $this->cancelRequestedAt->diffInSeconds($now) >= self::CANCEL_GRACE_SECONDS) {
             $this->acp->stop();
-            $this->markFinished('failed', $this->failureReason ?? 'Ask was cancelled.');
+            $this->markFinished(
+                $this->serverCancelled ? 'cancelled' : 'failed',
+                $this->serverCancelled ? null : ($this->failureReason ?? 'Ask was cancelled.'),
+            );
 
             return;
         }
@@ -144,7 +186,7 @@ class ActiveAgentAsk
 
         foreach ($pump->requests as $request) {
             if (($request['method'] ?? null) === 'session/request_permission') {
-                $this->handlePermissionRequest($request);
+                $this->handlePermissionRequest($serverUrl, $token, $request, $now);
             }
         }
 
@@ -159,10 +201,19 @@ class ActiveAgentAsk
             if ($outcome !== null) {
                 $this->usage = $outcome['usage'] ?? $this->usage;
 
-                if ($this->timedOut || $this->cancelling) {
+                if ($this->serverCancelled) {
+                    $this->markFinished('cancelled');
+                } elseif ($this->timedOut || $this->cancelling) {
                     $this->markFinished('failed', $this->failureReason ?? 'Ask was cancelled.');
                 } elseif ($outcome['status'] === 'cancelled') {
                     $this->markFinished('failed', 'The local agent cancelled the reply.');
+                } elseif ($outcome['status'] === 'completed' && ! $this->hasAnswerText) {
+                    if (! $this->emptyAnswerRetrySent && $outcome['stop_reason'] === 'end_turn') {
+                        $this->emptyAnswerRetrySent = true;
+                        $this->lifecycle->sendFollowUpPrompt(self::EMPTY_ANSWER_FOLLOWUP_PROMPT);
+                    } else {
+                        $this->markFinished('failed', self::EMPTY_ANSWER_FAILURE_REASON);
+                    }
                 } else {
                     $this->markFinished($outcome['status'], $outcome['failure_reason']);
                 }
@@ -170,7 +221,9 @@ class ActiveAgentAsk
         }
 
         if (! $this->isFinished() && ! $pump->running) {
-            if ($this->timedOut || $this->cancelling) {
+            if ($this->serverCancelled) {
+                $this->markFinished('cancelled');
+            } elseif ($this->timedOut || $this->cancelling) {
                 $this->markFinished('failed', $this->failureReason ?? 'Ask was cancelled.');
             } else {
                 $this->markFinished('failed', $this->lifecycle->unexpectedExitReason($pump));
@@ -180,7 +233,7 @@ class ActiveAgentAsk
 
     public function flushChunks(string $serverUrl, string $token): void
     {
-        if ($this->queuedChunks === []) {
+        if ($this->cancelling || $this->chunkStreamRejected || $this->queuedChunks === []) {
             return;
         }
 
@@ -188,7 +241,7 @@ class ActiveAgentAsk
             BatchFlusher::flush(
                 $this->queuedChunks,
                 self::MAX_CHUNK_BATCH_SIZE,
-                fn (array $batch) => $this->client->appendAskChunks($serverUrl, $token, $this->messageId, $batch),
+                fn (array $batch) => $this->sendChunkBatch($serverUrl, $token, $batch),
                 self::MAX_CHUNK_REQUEST_BYTES,
                 static fn (array $chunk): int => strlen($chunk['text']),
             );
@@ -198,6 +251,62 @@ class ActiveAgentAsk
             $this->queuedChunks = [];
             $this->acp->stop();
             $this->markFinished('failed', $exception->getMessage());
+        }
+    }
+
+    public function pollDecisionsAndTimeouts(string $serverUrl, string $token): void
+    {
+        if ($this->isFinished() || $this->cancelling || ! $this->lifecycle->isPrompting()) {
+            return;
+        }
+
+        $now = $this->clock->now();
+        $this->expireLocalPermissions($now);
+        $this->retryUnreportedPermissions($serverUrl, $token, $now);
+
+        try {
+            $decisions = $this->client->fetchAskDecisions($serverUrl, $token, $this->messageId);
+        } catch (ServerRequestException $exception) {
+            if ($exception->isTransient()) {
+                return;
+            }
+
+            throw $exception;
+        }
+
+        if ($decisions->cancelRequested) {
+            $this->beginServerCancellation($now);
+
+            return;
+        }
+
+        foreach ($decisions->decisions as $decision) {
+            $pending = $this->pendingPermissions[$decision->acpRequestId] ?? null;
+
+            if ($pending === null) {
+                continue;
+            }
+
+            if (($decision->status === 'allowed' || $decision->status === 'denied') && $decision->chosenOptionId !== null) {
+                $this->acp->sendResponse($pending['rpcId'], [
+                    'outcome' => [
+                        'outcome' => 'selected',
+                        'optionId' => $decision->chosenOptionId,
+                    ],
+                ]);
+                $this->toolTracker->recordPermissionOutcome($decision->acpRequestId, $pending['toolCall'], $decision->status);
+                $this->lastActivityAt = $now;
+                unset($this->pendingPermissions[$decision->acpRequestId]);
+
+                continue;
+            }
+
+            if ($decision->status === 'expired') {
+                $this->acp->sendResponse($pending['rpcId'], AcpPermissionOptions::rejectOutcome($pending['options']));
+                $this->toolTracker->recordPermissionOutcome($decision->acpRequestId, $pending['toolCall'], 'denied');
+                $this->lastActivityAt = $now;
+                unset($this->pendingPermissions[$decision->acpRequestId]);
+            }
         }
     }
 
@@ -224,7 +333,7 @@ class ActiveAgentAsk
                 $this->queuedChunks,
                 self::MAX_CHUNK_BATCH_SIZE,
                 self::MAX_FINAL_FLUSH_ATTEMPTS,
-                fn (array $batch) => $this->client->appendAskChunks($serverUrl, $token, $this->messageId, $batch),
+                fn (array $batch) => $this->sendChunkBatch($serverUrl, $token, $batch),
                 self::MAX_CHUNK_REQUEST_BYTES,
                 static fn (array $chunk): int => strlen($chunk['text']),
             );
@@ -238,6 +347,13 @@ class ActiveAgentAsk
             if ($exception->isTransient()) {
                 throw $exception;
             }
+
+            $this->chunkStreamRejected = true;
+            $this->acp->stop();
+        }
+
+        if (! $this->canStayWarm()) {
+            $this->acp->stop();
         }
 
         return [
@@ -275,6 +391,7 @@ class ActiveAgentAsk
     {
         return $this->finalStatus === 'completed'
             && ! $this->cancelling
+            && ! $this->serverCancelled
             && ! $this->timedOut
             && ! $this->chunkStreamRejected
             && $this->lifecycle->sessionId() !== null
@@ -290,6 +407,7 @@ class ActiveAgentAsk
             'status' => $this->finalStatus,
             'usage' => $this->usage,
             'files_read' => $this->filesRead,
+            'tools_used' => $this->toolTracker->buildToolsUsedPayload($this->filesRead),
         ];
 
         $modelUsed = $this->lifecycle->currentModelId();
@@ -319,9 +437,17 @@ class ActiveAgentAsk
      */
     private function handleSessionUpdate(array $params): void
     {
+        if ($this->cancelling) {
+            return;
+        }
+
         $text = $this->eventMapper->extractMessageChunkText($params);
 
         if ($text !== null && $text !== '') {
+            if (trim($text) !== '') {
+                $this->hasAnswerText = true;
+            }
+
             $this->enqueueChunkText($text);
 
             return;
@@ -343,6 +469,8 @@ class ActiveAgentAsk
                 $this->filesRead[] = $relative;
             }
         }
+
+        $this->toolTracker->recordSessionUpdate($params);
 
         $update = $params['update'] ?? null;
         if (is_array($update) && ($update['sessionUpdate'] ?? null) === 'usage_update' && is_array($update['usage'] ?? null)) {
@@ -382,7 +510,7 @@ class ActiveAgentAsk
     /**
      * @param  array<string, mixed>  $request
      */
-    private function handlePermissionRequest(array $request): void
+    private function handlePermissionRequest(string $serverUrl, string $token, array $request, CarbonImmutable $now): void
     {
         $rawId = $request['id'] ?? null;
 
@@ -390,26 +518,189 @@ class ActiveAgentAsk
             return;
         }
 
+        $acpRequestId = mb_substr((string) $rawId, 0, 128);
         $params = is_array($request['params'] ?? null) ? $request['params'] : [];
+        $toolCall = is_array($params['toolCall'] ?? null) ? $params['toolCall'] : [];
+        $rawInput = is_array($toolCall['rawInput'] ?? null) ? $toolCall['rawInput'] : [];
+
+        $rawTitle = is_string($toolCall['title'] ?? null) && trim($toolCall['title']) !== ''
+            ? trim($toolCall['title'])
+            : (is_string($rawInput['command'] ?? null) && trim($rawInput['command']) !== ''
+                ? trim($rawInput['command'])
+                : 'Command approval');
+        $title = mb_substr($rawTitle, 0, 500);
+
+        $rawKind = is_string($toolCall['kind'] ?? null) && trim($toolCall['kind']) !== ''
+            ? trim($toolCall['kind'])
+            : 'execute';
+        $kind = mb_substr($rawKind, 0, 64);
+
         $options = AcpPermissionOptions::parse($params);
 
-        $this->acp->sendResponse($rawId, AcpPermissionOptions::rejectOutcome($options));
+        if ($this->cancelling || $options === []) {
+            if (! $this->cancelling) {
+                $this->toolTracker->recordPermissionOutcome($acpRequestId, $toolCall, 'denied');
+            }
+
+            $this->acp->sendResponse($rawId, [
+                'outcome' => ['outcome' => 'cancelled'],
+            ]);
+
+            return;
+        }
+
+        if (isset($this->pendingPermissions[$acpRequestId])) {
+            return;
+        }
+
+        $this->pendingPermissions[$acpRequestId] = [
+            'rpcId' => $rawId,
+            'toolCall' => $toolCall,
+            'options' => $options,
+            'requestedAt' => $now,
+        ];
+        $this->lastActivityAt = $now;
+
+        try {
+            $this->client->reportAskPermission($serverUrl, $token, $this->messageId, $acpRequestId, $title, $kind, $options);
+        } catch (ServerRequestException $exception) {
+            if ($exception->isTransient()) {
+                $this->unreportedPermissions[$acpRequestId] = [
+                    'rpcId' => $rawId,
+                    'title' => $title,
+                    'kind' => $kind,
+                    'options' => $options,
+                ];
+
+                return;
+            }
+
+            if ($exception->statusCode() === 409) {
+                unset($this->pendingPermissions[$acpRequestId]);
+                $this->acp->sendResponse($rawId, [
+                    'outcome' => ['outcome' => 'cancelled'],
+                ]);
+
+                return;
+            }
+
+            unset($this->pendingPermissions[$acpRequestId]);
+
+            throw $exception;
+        }
+    }
+
+    private function retryUnreportedPermissions(string $serverUrl, string $token, CarbonImmutable $now): void
+    {
+        foreach ($this->unreportedPermissions as $acpRequestId => $entry) {
+            if (! isset($this->pendingPermissions[$acpRequestId])) {
+                unset($this->unreportedPermissions[$acpRequestId]);
+
+                continue;
+            }
+
+            try {
+                $this->client->reportAskPermission(
+                    $serverUrl,
+                    $token,
+                    $this->messageId,
+                    $acpRequestId,
+                    $entry['title'],
+                    $entry['kind'],
+                    $entry['options'],
+                );
+                $this->lastActivityAt = $now;
+                unset($this->unreportedPermissions[$acpRequestId]);
+            } catch (ServerRequestException $exception) {
+                if ($exception->isTransient()) {
+                    return;
+                }
+
+                unset($this->unreportedPermissions[$acpRequestId], $this->pendingPermissions[$acpRequestId]);
+
+                if ($exception->statusCode() === 409) {
+                    $this->acp->sendResponse($entry['rpcId'], [
+                        'outcome' => ['outcome' => 'cancelled'],
+                    ]);
+
+                    continue;
+                }
+
+                throw $exception;
+            }
+        }
+    }
+
+    private function expireLocalPermissions(CarbonImmutable $now): void
+    {
+        foreach ($this->pendingPermissions as $acpRequestId => $pending) {
+            if ($pending['requestedAt']->diffInSeconds($now) < self::DECISION_TIMEOUT_SECONDS) {
+                continue;
+            }
+
+            $this->acp->sendResponse($pending['rpcId'], AcpPermissionOptions::rejectOutcome($pending['options']));
+            $this->toolTracker->recordPermissionOutcome($acpRequestId, $pending['toolCall'], 'denied');
+            $this->lastActivityAt = $now;
+            unset($this->pendingPermissions[$acpRequestId], $this->unreportedPermissions[$acpRequestId]);
+        }
+    }
+
+    /**
+     * @param  list<array{sequence: int, text: string}>  $batch
+     */
+    private function sendChunkBatch(string $serverUrl, string $token, array $batch): void
+    {
+        $result = $this->client->appendAskChunks($serverUrl, $token, $this->messageId, $batch);
+
+        if ($result->cancelRequested) {
+            $this->beginServerCancellation($this->clock->now());
+        }
+    }
+
+    private function beginServerCancellation(CarbonImmutable $now): void
+    {
+        $this->serverCancelled = true;
+        $this->chunkStreamRejected = true;
+        $this->queuedChunks = [];
+
+        if ($this->isFinished()) {
+            $this->finalStatus = 'cancelled';
+            $this->failureReason = null;
+
+            return;
+        }
+
+        $this->cancelActiveSession($now);
     }
 
     private function beginTermination(CarbonImmutable $now, string $reason, bool $timedOut = false): void
     {
-        $this->cancelling = true;
         $this->timedOut = $this->timedOut || $timedOut;
-        $this->cancelRequestedAt = $now;
         $this->failureReason = $reason;
+        $this->cancelActiveSession($now);
+    }
+
+    private function cancelActiveSession(CarbonImmutable $now): void
+    {
+        if (! $this->cancelling) {
+            $this->cancelling = true;
+            $this->cancelRequestedAt = $now;
+        }
 
         try {
             $this->lifecycle->sendCancel();
-            // Flush InputStream so the child receives session/cancel before termination.
-            $this->acp->pump();
         } catch (\Throwable) {
             // Best-effort cancellation notification before process termination.
         }
+
+        foreach ($this->pendingPermissions as $pending) {
+            $this->acp->sendResponse($pending['rpcId'], [
+                'outcome' => ['outcome' => 'cancelled'],
+            ]);
+        }
+
+        $this->pendingPermissions = [];
+        $this->unreportedPermissions = [];
     }
 
     private function markFinished(string $status, ?string $failureReason = null): void

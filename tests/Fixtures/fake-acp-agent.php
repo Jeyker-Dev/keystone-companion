@@ -59,7 +59,135 @@ while (($line = fgets(STDIN)) !== false) {
 
     // Response to an agent->client request (e.g. session/request_permission).
     if (! isset($decoded['method']) && array_key_exists('id', $decoded)) {
-        if ($pendingPermissionPromptId !== null && ($decoded['id'] === 'perm-req-1' || $decoded['id'] === 'ask-perm-1')) {
+        $respId = $decoded['id'];
+
+        if ($pendingPermissionPromptId !== null && $scenario === 'ask_tools_used' && is_string($respId) && str_starts_with($respId, 'tu-perm-')) {
+            if ($respId === 'tu-perm-1') {
+                $send([
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'update' => [
+                            'sessionUpdate' => 'tool_call_update',
+                            'toolCallId' => 'cmd-1',
+                            'kind' => 'execute',
+                            'status' => 'completed',
+                        ],
+                    ],
+                ]);
+                $send([
+                    'jsonrpc' => '2.0',
+                    'id' => 'tu-perm-2',
+                    'method' => 'session/request_permission',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'toolCall' => [
+                            'toolCallId' => 'cmd-2',
+                            'title' => 'Run failing test',
+                            'kind' => 'execute',
+                            'rawInput' => ['command' => 'vendor/bin/pest --fail'],
+                        ],
+                        'options' => [
+                            ['optionId' => 'allow-cmd', 'name' => 'Allow once', 'kind' => 'allow_once'],
+                            ['optionId' => 'reject-plan', 'name' => 'Reject', 'kind' => 'reject_once'],
+                        ],
+                    ],
+                ]);
+            } elseif ($respId === 'tu-perm-2') {
+                $send([
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'update' => [
+                            'sessionUpdate' => 'tool_call_update',
+                            'toolCallId' => 'cmd-2',
+                            'kind' => 'execute',
+                            'status' => 'failed',
+                        ],
+                    ],
+                ]);
+                $send([
+                    'jsonrpc' => '2.0',
+                    'id' => 'tu-perm-3',
+                    'method' => 'session/request_permission',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'toolCall' => [
+                            'toolCallId' => 'cmd-3',
+                            'title' => 'rm -rf tmp',
+                            'kind' => 'execute',
+                        ],
+                        'options' => [
+                            ['optionId' => 'allow-cmd', 'name' => 'Allow once', 'kind' => 'allow_once'],
+                            ['optionId' => 'reject-plan', 'name' => 'Reject', 'kind' => 'reject_once'],
+                        ],
+                    ],
+                ]);
+            } elseif ($respId === 'tu-perm-3') {
+                $send([
+                    'jsonrpc' => '2.0',
+                    'id' => 'tu-perm-4',
+                    'method' => 'session/request_permission',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'toolCall' => [
+                            'toolCallId' => 'mcp-1',
+                            'title' => 'MCP Tool engram/mem_search',
+                            'kind' => 'execute',
+                        ],
+                        'options' => [
+                            ['optionId' => 'allow-cmd', 'name' => 'Allow once', 'kind' => 'allow_once'],
+                            ['optionId' => 'reject-plan', 'name' => 'Reject', 'kind' => 'reject_once'],
+                        ],
+                    ],
+                ]);
+            } elseif ($respId === 'tu-perm-4') {
+                $send([
+                    'jsonrpc' => '2.0',
+                    'id' => 'tu-perm-5',
+                    'method' => 'session/request_permission',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'toolCall' => [
+                            'toolCallId' => 'mcp-2',
+                            'title' => 'MCP · keystone · add_task',
+                            'kind' => 'execute',
+                        ],
+                        'options' => [
+                            ['optionId' => 'allow-cmd', 'name' => 'Allow once', 'kind' => 'allow_once'],
+                            ['optionId' => 'reject-plan', 'name' => 'Reject', 'kind' => 'reject_once'],
+                        ],
+                    ],
+                ]);
+            } elseif ($respId === 'tu-perm-5') {
+                $send([
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'update' => [
+                            'sessionUpdate' => 'agent_message_chunk',
+                            'content' => ['type' => 'text', 'text' => 'Tools executed.'],
+                        ],
+                    ],
+                ]);
+                $send([
+                    'jsonrpc' => '2.0',
+                    'id' => $pendingPermissionPromptId,
+                    'result' => [
+                        'stopReason' => 'end_turn',
+                        'usage' => ['input_tokens' => 90, 'output_tokens' => 15],
+                    ],
+                ]);
+                $pendingPermissionPromptId = null;
+            }
+
+            continue;
+        }
+
+        if ($pendingPermissionPromptId !== null && ($respId === 'perm-req-1' || $respId === 'ask-perm-1')) {
             $outcome = $decoded['result']['outcome']['outcome'] ?? 'unknown';
             $optionId = $decoded['result']['outcome']['optionId'] ?? null;
 
@@ -270,8 +398,176 @@ while (($line = fgets(STDIN)) !== false) {
             continue;
         }
 
+        if ($scenario === 'ask_empty_then_answer') {
+            if ($promptCount === 1) {
+                $send([
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'update' => [
+                            'sessionUpdate' => 'agent_thought_chunk',
+                            'content' => ['type' => 'text', 'text' => 'Thinking before empty end_turn'],
+                        ],
+                    ],
+                ]);
+                $send([
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'update' => [
+                            'sessionUpdate' => 'tool_call',
+                            'toolCallId' => 'read-empty-1',
+                            'kind' => 'read',
+                            'title' => 'File README.md',
+                            'status' => 'completed',
+                            'locations' => [['path' => getcwd().DIRECTORY_SEPARATOR.'README.md']],
+                        ],
+                    ],
+                ]);
+                $send([
+                    'jsonrpc' => '2.0',
+                    'id' => $id,
+                    'result' => [
+                        'stopReason' => 'end_turn',
+                        'usage' => ['input_tokens' => 100, 'output_tokens' => 5],
+                    ],
+                ]);
+
+                continue;
+            }
+
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_message_chunk',
+                        'content' => ['type' => 'text', 'text' => 'Recovered answer from read files.'],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'result' => [
+                    'stopReason' => 'end_turn',
+                    'usage' => ['input_tokens' => 120, 'output_tokens' => 20],
+                ],
+            ]);
+
+            continue;
+        }
+
+        if ($scenario === 'ask_empty_twice') {
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_thought_chunk',
+                        'content' => ['type' => 'text', 'text' => "Thought on prompt {$promptCount}"],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'result' => [
+                    'stopReason' => 'end_turn',
+                    'usage' => ['input_tokens' => 80, 'output_tokens' => 0],
+                ],
+            ]);
+
+            continue;
+        }
+
+        if ($scenario === 'ask_tools_used') {
+            $pendingPermissionPromptId = $id;
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'tool_call',
+                        'toolCallId' => 'read-skill-1',
+                        'kind' => 'read',
+                        'status' => 'completed',
+                        'locations' => [['path' => getcwd().DIRECTORY_SEPARATOR.'.agents/skills/clean-code/SKILL.md']],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'tool_call',
+                        'toolCallId' => 'read-readme-1',
+                        'kind' => 'read',
+                        'status' => 'completed',
+                        'locations' => [['path' => getcwd().DIRECTORY_SEPARATOR.'README.md']],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'tool_call',
+                        'toolCallId' => 'mcp-3',
+                        'title' => 'MCP Tool mem_context',
+                        'kind' => 'mcp',
+                        'status' => 'failed',
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'tool_call',
+                        'toolCallId' => 'cmd-1',
+                        'title' => 'php artisan test --compact',
+                        'kind' => 'execute',
+                        'status' => 'pending',
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => 'tu-perm-1',
+                'method' => 'session/request_permission',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'toolCall' => [
+                        'toolCallId' => 'cmd-1',
+                        'title' => 'php artisan test --compact',
+                        'kind' => 'execute',
+                    ],
+                    'options' => [
+                        ['optionId' => 'allow-cmd', 'name' => 'Allow once', 'kind' => 'allow_once'],
+                        ['optionId' => 'reject-plan', 'name' => 'Reject', 'kind' => 'reject_once'],
+                    ],
+                ],
+            ]);
+
+            continue;
+        }
+
         if ($scenario === 'ask_permission') {
             $pendingPermissionPromptId = $id;
+            $permTitle = getenv('FAKE_ACP_PERMISSION_TITLE') ?: 'Run shell command';
+            $permKind = getenv('FAKE_ACP_PERMISSION_KIND') ?: 'execute';
             $send([
                 'jsonrpc' => '2.0',
                 'id' => 'ask-perm-1',
@@ -279,8 +575,8 @@ while (($line = fgets(STDIN)) !== false) {
                 'params' => [
                     'sessionId' => $sessionId,
                     'toolCall' => [
-                        'title' => 'Run shell command',
-                        'kind' => 'execute',
+                        'title' => $permTitle,
+                        'kind' => $permKind,
                     ],
                     'options' => [
                         ['optionId' => 'allow-cmd', 'name' => 'Allow once', 'kind' => 'allow_once'],

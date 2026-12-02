@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Data\AgentRunDetailData;
+use App\Data\AppendAskChunksResultData;
 use App\Data\CompanionAskDetailData;
 use App\Data\CompanionJobData;
 use App\Data\DetectedAgentData;
@@ -340,69 +341,25 @@ class KeystoneClient
         string $kind,
         array $options,
     ): int {
-        $response = $this->send(
-            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/runs/{$runId}/permissions", [
-                'acp_request_id' => $acpRequestId,
-                'title' => $title,
-                'kind' => $kind,
-                'options' => $options,
-            ]),
+        return $this->reportPermission(
+            $serverUrl,
+            $token,
+            "/api/companion/runs/{$runId}/permissions",
             "reporting permission for run #{$runId}",
+            $acpRequestId,
+            $title,
+            $kind,
+            $options,
         );
-
-        $this->guardAuthResponse($response);
-
-        if (! $response->successful()) {
-            throw ServerRequestException::fromStatus($response->status(), "reporting permission for run #{$runId}");
-        }
-
-        $permissionId = $response->json('permission.id');
-
-        if (! is_numeric($permissionId)) {
-            throw ServerRequestException::invalidPayload("reporting permission for run #{$runId}");
-        }
-
-        return (int) $permissionId;
     }
 
     public function fetchRunDecisions(string $serverUrl, string $token, int $runId): RunDecisionsData
     {
-        $response = $this->send(
-            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->get("/api/companion/runs/{$runId}/permissions/decisions"),
+        return $this->fetchDecisions(
+            $serverUrl,
+            $token,
+            "/api/companion/runs/{$runId}/permissions/decisions",
             "polling decisions for run #{$runId}",
-        );
-
-        $this->guardAuthResponse($response);
-
-        if (! $response->successful()) {
-            throw ServerRequestException::fromStatus($response->status(), "polling decisions for run #{$runId}");
-        }
-
-        $body = $response->json();
-
-        if (! is_array($body)) {
-            throw ServerRequestException::invalidPayload("polling decisions for run #{$runId}");
-        }
-
-        $decisions = [];
-        $rawDecisions = is_array($body['decisions'] ?? null) ? $body['decisions'] : [];
-
-        foreach ($rawDecisions as $raw) {
-            if (! is_array($raw) || ! isset($raw['id'], $raw['acp_request_id'], $raw['status'])) {
-                continue;
-            }
-
-            $decisions[] = new RunPermissionDecisionData(
-                id: (int) $raw['id'],
-                acpRequestId: (string) $raw['acp_request_id'],
-                status: (string) $raw['status'],
-                chosenOptionId: is_string($raw['chosen_option_id'] ?? null) ? $raw['chosen_option_id'] : null,
-            );
-        }
-
-        return new RunDecisionsData(
-            cancelRequested: (bool) ($body['cancel_requested'] ?? false),
-            decisions: $decisions,
         );
     }
 
@@ -479,7 +436,7 @@ class KeystoneClient
     /**
      * @param  list<array{sequence: int, text: string}>  $chunks
      */
-    public function appendAskChunks(string $serverUrl, string $token, int $messageId, array $chunks): void
+    public function appendAskChunks(string $serverUrl, string $token, int $messageId, array $chunks): AppendAskChunksResultData
     {
         $response = $this->send(
             fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/asks/{$messageId}/chunks", [
@@ -493,6 +450,53 @@ class KeystoneClient
         if (! $response->successful()) {
             throw ServerRequestException::fromStatus($response->status(), "appending chunks for ask #{$messageId}");
         }
+
+        $body = $response->json();
+
+        if (! is_array($body)) {
+            throw ServerRequestException::invalidPayload("appending chunks for ask #{$messageId}");
+        }
+
+        return new AppendAskChunksResultData(
+            appended: (int) ($body['appended'] ?? 0),
+            lastSequence: (int) ($body['last_sequence'] ?? 0),
+            messageStatus: (string) ($body['message_status'] ?? 'pending'),
+            cancelRequested: (bool) ($body['cancel_requested'] ?? false),
+        );
+    }
+
+    /**
+     * @param  list<array{optionId: string, name: string, kind: string}>  $options
+     */
+    public function reportAskPermission(
+        string $serverUrl,
+        string $token,
+        int $messageId,
+        string $acpRequestId,
+        string $title,
+        string $kind,
+        array $options,
+    ): int {
+        return $this->reportPermission(
+            $serverUrl,
+            $token,
+            "/api/companion/asks/{$messageId}/permissions",
+            "reporting permission for ask #{$messageId}",
+            $acpRequestId,
+            $title,
+            $kind,
+            $options,
+        );
+    }
+
+    public function fetchAskDecisions(string $serverUrl, string $token, int $messageId): RunDecisionsData
+    {
+        return $this->fetchDecisions(
+            $serverUrl,
+            $token,
+            "/api/companion/asks/{$messageId}/permissions/decisions",
+            "polling decisions for ask #{$messageId}",
+        );
     }
 
     /**
@@ -510,6 +514,89 @@ class KeystoneClient
         if (! $response->successful()) {
             throw ServerRequestException::fromStatus($response->status(), "finishing ask #{$messageId}");
         }
+    }
+
+    /**
+     * @param  list<array{optionId: string, name: string, kind: string}>  $options
+     */
+    private function reportPermission(
+        string $serverUrl,
+        string $token,
+        string $path,
+        string $context,
+        string $acpRequestId,
+        string $title,
+        string $kind,
+        array $options,
+    ): int {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post($path, [
+                'acp_request_id' => $acpRequestId,
+                'title' => $title,
+                'kind' => $kind,
+                'options' => $options,
+            ]),
+            $context,
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), $context);
+        }
+
+        $permissionId = $response->json('permission.id');
+
+        if (! is_numeric($permissionId)) {
+            throw ServerRequestException::invalidPayload($context);
+        }
+
+        return (int) $permissionId;
+    }
+
+    private function fetchDecisions(
+        string $serverUrl,
+        string $token,
+        string $path,
+        string $context,
+    ): RunDecisionsData {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->get($path),
+            $context,
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), $context);
+        }
+
+        $body = $response->json();
+
+        if (! is_array($body)) {
+            throw ServerRequestException::invalidPayload($context);
+        }
+
+        $decisions = [];
+        $rawDecisions = is_array($body['decisions'] ?? null) ? $body['decisions'] : [];
+
+        foreach ($rawDecisions as $raw) {
+            if (! is_array($raw) || ! isset($raw['id'], $raw['acp_request_id'], $raw['status'])) {
+                continue;
+            }
+
+            $decisions[] = new RunPermissionDecisionData(
+                id: (int) $raw['id'],
+                acpRequestId: (string) $raw['acp_request_id'],
+                status: (string) $raw['status'],
+                chosenOptionId: is_string($raw['chosen_option_id'] ?? null) ? $raw['chosen_option_id'] : null,
+            );
+        }
+
+        return new RunDecisionsData(
+            cancelRequested: (bool) ($body['cancel_requested'] ?? false),
+            decisions: $decisions,
+        );
     }
 
     /**

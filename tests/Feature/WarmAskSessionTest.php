@@ -221,6 +221,7 @@ it('applies session/set_model after session/set_mode plan and sends model_used a
             ],
         ], 200),
         'https://keystone.test/api/companion/asks/101/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
+        'https://keystone.test/api/companion/asks/*/permissions/decisions' => Http::response(['cancel_requested' => false, 'decisions' => []], 200),
         'https://keystone.test/api/companion/asks/101/finish' => Http::response(['message' => ['id' => 101, 'status' => 'completed']], 200),
     ]);
 
@@ -288,6 +289,7 @@ it('falls back to default model and reports actual model_used when session/set_m
             ],
         ], 200),
         'https://keystone.test/api/companion/asks/102/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
+        'https://keystone.test/api/companion/asks/*/permissions/decisions' => Http::response(['cancel_requested' => false, 'decisions' => []], 200),
         'https://keystone.test/api/companion/asks/102/finish' => Http::response(['message' => ['id' => 102, 'status' => 'completed']], 200),
     ]);
 
@@ -383,6 +385,7 @@ it('reuses warm session for the same conversation sending only the new question,
             ],
         ], 200),
         'https://keystone.test/api/companion/asks/110/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
+        'https://keystone.test/api/companion/asks/*/permissions/decisions' => Http::response(['cancel_requested' => false, 'decisions' => []], 200),
         'https://keystone.test/api/companion/asks/110/finish' => Http::response(['message' => ['id' => 110, 'status' => 'completed']], 200),
         'https://keystone.test/api/companion/asks/111/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
         'https://keystone.test/api/companion/asks/111/finish' => Http::response(['message' => ['id' => 111, 'status' => 'completed']], 200),
@@ -450,6 +453,7 @@ it('skips setup completely when reusing a warm session with the same model', fun
             ],
         ], 200),
         'https://keystone.test/api/companion/asks/112/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
+        'https://keystone.test/api/companion/asks/*/permissions/decisions' => Http::response(['cancel_requested' => false, 'decisions' => []], 200),
         'https://keystone.test/api/companion/asks/112/finish' => Http::response(['message' => ['id' => 112, 'status' => 'completed']], 200),
         'https://keystone.test/api/companion/asks/113/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
         'https://keystone.test/api/companion/asks/113/finish' => Http::response(['message' => ['id' => 113, 'status' => 'completed']], 200),
@@ -497,6 +501,7 @@ it('starts a fresh session on conversation change, project change, or previous_a
             ],
         ], 200),
         'https://keystone.test/api/companion/asks/120/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
+        'https://keystone.test/api/companion/asks/*/permissions/decisions' => Http::response(['cancel_requested' => false, 'decisions' => []], 200),
         'https://keystone.test/api/companion/asks/120/finish' => Http::response(['message' => ['id' => 120, 'status' => 'completed']], 200),
         'https://keystone.test/api/companion/asks/121/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
         'https://keystone.test/api/companion/asks/121/finish' => Http::response(['message' => ['id' => 121, 'status' => 'completed']], 200),
@@ -548,6 +553,7 @@ it('starts a fresh session on retry after failure and when the warm process died
             ],
         ], 200),
         'https://keystone.test/api/companion/asks/130/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
+        'https://keystone.test/api/companion/asks/*/permissions/decisions' => Http::response(['cancel_requested' => false, 'decisions' => []], 200),
         'https://keystone.test/api/companion/asks/130/finish' => Http::response(['message' => ['id' => 130, 'status' => $crashFirst ? 'failed' : 'completed']], 200),
         'https://keystone.test/api/companion/asks/131/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
         'https://keystone.test/api/companion/asks/131/finish' => Http::response(['message' => ['id' => 131, 'status' => 'completed']], 200),
@@ -619,6 +625,7 @@ it('closes the warm session after the 10-minute idle timeout and starts fresh on
             ],
         ], 200),
         'https://keystone.test/api/companion/asks/140/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
+        'https://keystone.test/api/companion/asks/*/permissions/decisions' => Http::response(['cancel_requested' => false, 'decisions' => []], 200),
         'https://keystone.test/api/companion/asks/140/finish' => Http::response(['message' => ['id' => 140, 'status' => 'completed']], 200),
         'https://keystone.test/api/companion/asks/141/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
         'https://keystone.test/api/companion/asks/141/finish' => Http::response(['message' => ['id' => 141, 'status' => 'completed']], 200),
@@ -673,6 +680,7 @@ it('keeps agent runs unaffected when a warm ask session exists and reuses the wa
             ],
         ], 200),
         'https://keystone.test/api/companion/asks/150/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
+        'https://keystone.test/api/companion/asks/*/permissions/decisions' => Http::response(['cancel_requested' => false, 'decisions' => []], 200),
         'https://keystone.test/api/companion/asks/150/finish' => Http::response(['message' => ['id' => 150, 'status' => 'completed']], 200),
         'https://keystone.test/api/companion/asks/151/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending'], 201),
         'https://keystone.test/api/companion/asks/151/finish' => Http::response(['message' => ['id' => 151, 'status' => 'completed']], 200),
@@ -698,4 +706,51 @@ it('keeps agent runs unaffected when a warm ask session exists and reuses the wa
 
     Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/runs/95/finish' && $r['status'] === 'completed');
     Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/151/finish' && $r['status'] === 'completed' && $r['setup_ms'] === 0);
+});
+
+it('discards the warm session after server cancellation and starts fresh on the next question', function (): void {
+    ($this->installAgy)('ask_success');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200),
+        'https://keystone.test/api/companion/jobs' => Http::sequence()
+            ->push(['poll_interval' => 3, 'jobs' => [['id' => 660, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 160], 'status' => 'pending', 'created_at' => '2026-12-02T10:00:01+00:00']]], 200)
+            ->push(['poll_interval' => 3, 'jobs' => [['id' => 661, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 161], 'status' => 'pending', 'created_at' => '2026-12-02T10:00:06+00:00']]], 200)
+            ->push(['poll_interval' => 3, 'jobs' => [['id' => 662, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 162], 'status' => 'pending', 'created_at' => '2026-12-02T10:00:12+00:00']]], 200)
+            ->whenEmpty(Http::response(['poll_interval' => 3, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/660/claim' => Http::response(['job' => ['id' => 660, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 160], 'status' => 'claimed']], 200),
+        'https://keystone.test/api/companion/jobs/661/claim' => Http::response(['job' => ['id' => 661, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 161], 'status' => 'claimed']], 200),
+        'https://keystone.test/api/companion/jobs/662/claim' => Http::response(['job' => ['id' => 662, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 162], 'status' => 'claimed']], 200),
+        'https://keystone.test/api/companion/asks/160' => Http::response([
+            'ask' => ['id' => 160, 'ai_conversation_id' => 80, 'project_id' => 7, 'status' => 'pending', 'project_context' => 'CTX_1', 'history' => [], 'question' => 'Q1', 'previous_assistant_message_id' => null],
+        ], 200),
+        'https://keystone.test/api/companion/asks/161' => Http::response([
+            'ask' => ['id' => 161, 'ai_conversation_id' => 80, 'project_id' => 7, 'status' => 'pending', 'project_context' => 'CTX_2', 'history' => [['role' => 'user', 'content' => 'Q1']], 'question' => 'Q2', 'previous_assistant_message_id' => 160],
+        ], 200),
+        'https://keystone.test/api/companion/asks/162' => Http::response([
+            'ask' => ['id' => 162, 'ai_conversation_id' => 80, 'project_id' => 7, 'status' => 'pending', 'project_context' => 'FRESH_CTX_AFTER_CANCEL', 'history' => [['role' => 'user', 'content' => 'Q1']], 'question' => 'Q3', 'previous_assistant_message_id' => 160],
+        ], 200),
+        'https://keystone.test/api/companion/asks/160/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending', 'cancel_requested' => false], 201),
+        'https://keystone.test/api/companion/asks/160/finish' => Http::response(['message' => ['id' => 160, 'status' => 'completed']], 200),
+        'https://keystone.test/api/companion/asks/161/chunks' => Http::response(['appended' => 0, 'last_sequence' => 0, 'message_status' => 'cancelled', 'cancel_requested' => true], 200),
+        'https://keystone.test/api/companion/asks/161/finish' => Http::response(['message' => ['id' => 161, 'status' => 'cancelled']], 200),
+        'https://keystone.test/api/companion/asks/162/chunks' => Http::response(['appended' => 2, 'last_sequence' => 2, 'message_status' => 'pending', 'cancel_requested' => false], 201),
+        'https://keystone.test/api/companion/asks/162/finish' => Http::response(['message' => ['id' => 162, 'status' => 'completed']], 200),
+        'https://keystone.test/api/companion/asks/*/permissions/decisions' => Http::response(['cancel_requested' => false, 'decisions' => []], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 3])->assertExitCode(0);
+
+    $askLog = ($this->readAskLog)();
+    $started = collect($askLog)->where('event', 'started')->values();
+    $prompts = collect($askLog)->where('event', 'received')->pluck('message')
+        ->filter(fn (array $m): bool => ($m['method'] ?? null) === 'session/prompt')
+        ->values();
+
+    expect($started)->toHaveCount(2)
+        ->and($prompts)->toHaveCount(3)
+        ->and($prompts[2]['params']['prompt'][0]['text'])->toContain('FRESH_CTX_AFTER_CANCEL');
+
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/161/finish' && $r['status'] === 'cancelled');
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/162/finish' && $r['status'] === 'completed');
 });
