@@ -3,11 +3,18 @@
 namespace App\Providers;
 
 use App\Contracts\Clock;
+use App\Contracts\ProcessRunner;
+use App\Contracts\ServiceManager;
 use App\Contracts\Sleeper;
+use App\Contracts\Terminal;
 use App\Services\AgentDetector;
 use App\Services\ConfigStore;
+use App\Services\Service\ServiceDefinitionResolver;
+use App\Services\Service\ServiceManagerFactory;
+use App\Services\SymfonyProcessRunner;
 use App\Services\SystemClock;
 use App\Services\SystemSleeper;
+use App\Services\SystemTerminal;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Support\ServiceProvider;
 
@@ -25,5 +32,15 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(AgentDetector::class);
         $this->app->singleton(Clock::class, SystemClock::class);
         $this->app->singleton(Sleeper::class, SystemSleeper::class);
+        $this->app->singleton(ProcessRunner::class, SymfonyProcessRunner::class);
+        $this->app->singleton(Terminal::class, SystemTerminal::class);
+        $this->app->singleton(ServiceDefinitionResolver::class);
+        $this->app->singleton(
+            ServiceManager::class,
+            static fn ($app): ServiceManager => ServiceManagerFactory::forOsFamily(
+                PHP_OS_FAMILY,
+                $app->make(ProcessRunner::class),
+            ),
+        );
     }
 }

@@ -2,7 +2,9 @@
 
 namespace App\Commands;
 
+use App\Contracts\ServiceManager;
 use App\Contracts\Sleeper;
+use App\Contracts\Terminal;
 use App\Data\CompanionConfigData;
 use App\Enums\PairingStatus;
 use App\Exceptions\CompanionException;
@@ -10,6 +12,7 @@ use App\Exceptions\ServerRequestException;
 use App\Services\CompanionVersion;
 use App\Services\ConfigStore;
 use App\Services\KeystoneClient;
+use App\Services\Service\ServiceDefinitionResolver;
 use LaravelZero\Framework\Commands\Command;
 
 class PairCommand extends Command
@@ -18,7 +21,8 @@ class PairCommand extends Command
 
     protected $signature = 'pair
         {--server= : Keystone server URL (overrides KEYSTONE_SERVER and default)}
-        {--force : Replace an existing local pairing}';
+        {--force : Replace an existing local pairing}
+        {--no-service : Skip prompting to install the background service after pairing}';
 
     protected $description = 'Pair this computer with your Keystone account';
 
@@ -26,6 +30,9 @@ class PairCommand extends Command
         ConfigStore $configStore,
         KeystoneClient $client,
         Sleeper $sleeper,
+        ServiceManager $serviceManager,
+        ServiceDefinitionResolver $definitionResolver,
+        Terminal $terminal,
     ): int {
         $existing = $configStore->load();
 
@@ -101,7 +108,7 @@ class PairCommand extends Command
 
                 $pairedName = $poll->deviceName ?? $deviceName;
                 $this->info("Paired successfully as {$pairedName}.");
-                $this->line('Run `keystone-companion run` to keep this computer online.');
+                $this->handlePostPairingService($serviceManager, $definitionResolver, $terminal);
 
                 return self::SUCCESS;
             }
@@ -124,5 +131,47 @@ class PairCommand extends Command
         $this->error('Pairing code expired. Run `keystone-companion pair` to try again.');
 
         return self::FAILURE;
+    }
+
+    private function handlePostPairingService(
+        ServiceManager $serviceManager,
+        ServiceDefinitionResolver $definitionResolver,
+        Terminal $terminal,
+    ): void {
+        if (! $serviceManager->isSupported()) {
+            $this->line('Run `keystone-companion run` to keep this computer online.');
+
+            return;
+        }
+
+        if ((bool) $this->option('no-service') || ! $terminal->isInteractiveTty($this->input)) {
+            $this->printServiceInstallHint();
+
+            return;
+        }
+
+        if (! $this->confirm('Start Keystone Companion automatically when you log in?', true)) {
+            $this->printServiceInstallHint();
+
+            return;
+        }
+
+        try {
+            $serviceManager->install($definitionResolver->resolve());
+        } catch (CompanionException $exception) {
+            $this->warn($exception->getMessage());
+            $this->line('Run `keystone-companion run` to keep this computer online.');
+
+            return;
+        }
+
+        $this->info('Service installed and started.');
+        $this->line("  Unit: {$serviceManager->unitPath()}");
+        $this->line("  Logs: {$serviceManager->logsHint()}");
+    }
+
+    private function printServiceInstallHint(): void
+    {
+        $this->line('Run `keystone-companion service install` to start automatically on login, or `keystone-companion run` to run in the foreground.');
     }
 }

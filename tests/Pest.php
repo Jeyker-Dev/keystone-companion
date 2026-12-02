@@ -1,11 +1,29 @@
 <?php
 
+use App\Contracts\ProcessRunner;
+use App\Contracts\ServiceManager;
+use App\Data\ProcessResultData;
+use App\Services\Service\SystemdUserServiceManager;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
 uses(TestCase::class)
     ->beforeEach(function (): void {
         Http::preventStrayRequests();
+
+        $fakeRunner = new class implements ProcessRunner
+        {
+            public function run(array $command): ProcessResultData
+            {
+                return new ProcessResultData(1, '', 'ProcessRunner not mocked in test');
+            }
+        };
+
+        $this->app->instance(ProcessRunner::class, $fakeRunner);
+        $this->app->instance(
+            ServiceManager::class,
+            new SystemdUserServiceManager($fakeRunner, sys_get_temp_dir().'/keystone-companion-unmocked-unit-'.bin2hex(random_bytes(4)).'.service'),
+        );
     })
     ->in('Feature', 'Unit');
 
