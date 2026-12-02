@@ -389,10 +389,11 @@ class RunCommand extends Command
         Clock $clock,
         ?WarmAskSession &$warmAskSession,
     ): ?ActiveAgentAsk {
-        $activeAsk->pump();
+        $activeAsk->pump($config->server, $config->token);
 
         if ($now->gte($nextAskPollAt)) {
             $activeAsk->flushChunks($config->server, $config->token);
+            $activeAsk->pollDecisionsAndTimeouts($config->server, $config->token);
             $nextAskPollAt = $clock->now()->addSeconds(self::ACTIVE_POLL_INTERVAL_SECONDS);
         }
 

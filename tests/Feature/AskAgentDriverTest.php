@@ -170,6 +170,10 @@ it('runs ask_agent in linked repo with plan mode, builds prompt with context+his
             'last_sequence' => 2,
             'message_status' => 'pending',
         ], 201),
+        'https://keystone.test/api/companion/asks/81/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
         'https://keystone.test/api/companion/asks/81/finish' => Http::response([
             'message' => [
                 'id' => 81,
@@ -286,8 +290,10 @@ it('fails the ask when setting plan mode returns an error', function (): void {
     });
 });
 
-it('immediately auto-rejects every session/request_permission with a reject optionId and never allows', function (): void {
-    ($this->installAgy)('ask_permission');
+it('relays session/request_permission for Ask, awaits decision, and replies with selected option while staying in plan mode', function (string $decisionStatus, string $optionId, string $permTitle): void {
+    ($this->installAgy)('ask_permission', [
+        'FAKE_ACP_PERMISSION_TITLE' => $permTitle,
+    ]);
 
     Http::fake([
         'https://keystone.test/api/companion/heartbeat' => Http::sequence()
@@ -312,13 +318,138 @@ it('immediately auto-rejects every session/request_permission with a reject opti
                 'question' => 'Run tests?',
             ],
         ], 200),
+        'https://keystone.test/api/companion/asks/83/permissions' => Http::response([
+            'permission' => ['id' => 951, 'acp_request_id' => 'ask-perm-1', 'status' => 'pending'],
+        ], 201),
+        'https://keystone.test/api/companion/asks/83/permissions/decisions' => function () use ($decisionStatus, $optionId) {
+            $permissionPosted = collect(Http::recorded())
+                ->contains(fn (array $pair): bool => $pair[0]->url() === 'https://keystone.test/api/companion/asks/83/permissions');
+
+            if (! $permissionPosted) {
+                return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+            }
+
+            return Http::response([
+                'cancel_requested' => false,
+                'decisions' => [
+                    [
+                        'id' => 951,
+                        'acp_request_id' => 'ask-perm-1',
+                        'status' => $decisionStatus,
+                        'chosen_option_id' => $optionId,
+                    ],
+                ],
+            ], 200);
+        },
         'https://keystone.test/api/companion/asks/83/chunks' => Http::response([
             'appended' => 1,
             'last_sequence' => 1,
             'message_status' => 'pending',
+            'cancel_requested' => false,
         ], 201),
         'https://keystone.test/api/companion/asks/83/finish' => Http::response([
             'message' => ['id' => 83, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    Http::assertSent(function (Request $request) use ($permTitle): bool {
+        return $request->url() === 'https://keystone.test/api/companion/asks/83/permissions'
+            && $request['acp_request_id'] === 'ask-perm-1'
+            && $request['title'] === $permTitle
+            && $request['kind'] === 'execute'
+            && count($request['options']) === 2;
+    });
+
+    $received = collect(($this->readLog)())->where('event', 'received')->pluck('message');
+    $setMode = $received->first(fn (array $m): bool => ($m['method'] ?? null) === 'session/set_mode');
+    $permResponses = $received
+        ->filter(fn (array $m): bool => ! isset($m['method']) && ($m['id'] ?? null) === 'ask-perm-1')
+        ->values();
+
+    expect($setMode['params']['modeId'])->toBe('plan')
+        ->and($permResponses)->toHaveCount(1)
+        ->and($permResponses->first()['result']['outcome'])->toBe([
+            'outcome' => 'selected',
+            'optionId' => $optionId,
+        ]);
+
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/83/finish' && $r['status'] === 'completed');
+})->with([
+    'command allowed' => ['allowed', 'allow-cmd', 'Run shell command'],
+    'command denied' => ['denied', 'reject-plan', 'Run shell command'],
+    'mcp tool allowed' => ['allowed', 'allow-cmd', 'MCP Tool engram/mem_search'],
+]);
+
+it('replies with reject option when Ask permission decision is expired or when local 300s timeout elapses', function (bool $serverExpired): void {
+    ($this->installAgy)('ask_permission');
+
+    $this->advanceStepCallback = function () use ($serverExpired): int {
+        if ($serverExpired) {
+            return 2;
+        }
+
+        $permissionPosted = collect(Http::recorded())
+            ->contains(fn (array $pair): bool => $pair[0]->url() === 'https://keystone.test/api/companion/asks/183/permissions');
+
+        return $permissionPosted ? 120 : 2;
+    };
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 312, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 183], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/312/claim' => Http::response([
+            'job' => ['id' => 312, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 183], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/183' => Http::response([
+            'ask' => [
+                'id' => 183,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Wait for timeout?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/183/permissions' => Http::response([
+            'permission' => ['id' => 952, 'acp_request_id' => 'ask-perm-1', 'status' => 'pending'],
+        ], 201),
+        'https://keystone.test/api/companion/asks/183/permissions/decisions' => function () use ($serverExpired) {
+            $permissionPosted = collect(Http::recorded())
+                ->contains(fn (array $pair): bool => $pair[0]->url() === 'https://keystone.test/api/companion/asks/183/permissions');
+
+            if ($serverExpired && $permissionPosted) {
+                return Http::response([
+                    'cancel_requested' => false,
+                    'decisions' => [
+                        [
+                            'id' => 952,
+                            'acp_request_id' => 'ask-perm-1',
+                            'status' => 'expired',
+                            'chosen_option_id' => null,
+                        ],
+                    ],
+                ], 200);
+            }
+
+            return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+        },
+        'https://keystone.test/api/companion/asks/183/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+            'cancel_requested' => false,
+        ], 201),
+        'https://keystone.test/api/companion/asks/183/finish' => Http::response([
+            'message' => ['id' => 183, 'status' => 'completed'],
         ], 200),
     ]);
 
@@ -336,9 +467,13 @@ it('immediately auto-rejects every session/request_permission with a reject opti
             'optionId' => 'reject-plan',
         ]);
 
-    Http::assertNotSent(fn (Request $r): bool => str_contains($r->url(), '/permissions'));
-    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/83/finish' && $r['status'] === 'completed');
-});
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/183/permissions');
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/183/permissions/decisions');
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/183/finish' && $r['status'] === 'completed');
+})->with([
+    'server expired' => [true],
+    'local 300s timeout' => [false],
+]);
 
 it('batches ask chunks respecting 100-item count cap, strictly increasing sequence, and transient retry', function (): void {
     ($this->installAgy)('ask_many_chunks');
@@ -370,6 +505,10 @@ it('batches ask chunks respecting 100-item count cap, strictly increasing sequen
             ->push(['message' => 'Temporary 500'], 500)
             ->push(['appended' => 100, 'last_sequence' => 100, 'message_status' => 'pending'], 201)
             ->push(['appended' => 25, 'last_sequence' => 125, 'message_status' => 'pending'], 201),
+        'https://keystone.test/api/companion/asks/84/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
         'https://keystone.test/api/companion/asks/84/finish' => Http::response([
             'message' => ['id' => 84, 'status' => 'completed'],
         ], 200),
@@ -423,6 +562,10 @@ it('splits and batches oversized ask chunks within the 32768-byte per-request ca
             'last_sequence' => 1,
             'message_status' => 'pending',
         ], 201),
+        'https://keystone.test/api/companion/asks/85/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
         'https://keystone.test/api/companion/asks/85/finish' => Http::response([
             'message' => ['id' => 85, 'status' => 'completed'],
         ], 200),
@@ -504,6 +647,10 @@ it('converts tool_call read paths to repo-relative, drops outside-repo/symlinks,
             'last_sequence' => 1,
             'message_status' => 'pending',
         ], 201),
+        'https://keystone.test/api/companion/asks/86/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
         'https://keystone.test/api/companion/asks/86/finish' => Http::response([
             'message' => ['id' => 86, 'status' => 'completed'],
         ], 200),
@@ -551,6 +698,10 @@ it('finishes failed with a short user-facing reason when the agent crashes durin
                 'history' => [],
                 'question' => 'Crash?',
             ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/87/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
         ], 200),
         'https://keystone.test/api/companion/asks/87/finish' => Http::response([
             'message' => ['id' => 87, 'status' => 'failed'],
@@ -604,6 +755,10 @@ it('sends session/cancel, stops the process, and finishes failed when the 5-minu
             'last_sequence' => 1,
             'message_status' => 'pending',
         ], 201),
+        'https://keystone.test/api/companion/asks/88/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
         'https://keystone.test/api/companion/asks/88/finish' => Http::response([
             'message' => ['id' => 88, 'status' => 'failed'],
         ], 200),
@@ -731,6 +886,10 @@ it('runs an ask concurrently with an active agent run, enforces one ask at a tim
             'last_sequence' => 2,
             'message_status' => 'pending',
         ], 201),
+        'https://keystone.test/api/companion/asks/92/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
         'https://keystone.test/api/companion/asks/92/finish' => Http::response([
             'message' => ['id' => 92, 'status' => 'completed'],
         ], 200),
@@ -787,6 +946,10 @@ it('sends one follow-up prompt in the same session when an ask turn ends with no
             'last_sequence' => 1,
             'message_status' => 'pending',
         ], 201),
+        'https://keystone.test/api/companion/asks/94/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
         'https://keystone.test/api/companion/asks/94/finish' => Http::response([
             'message' => ['id' => 94, 'status' => 'completed'],
         ], 200),
@@ -846,6 +1009,10 @@ it('marks the ask failed when the single empty-answer follow-up prompt also prod
                 'history' => [],
                 'question' => 'Why is it empty?',
             ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/95/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
         ], 200),
         'https://keystone.test/api/companion/asks/95/finish' => Http::response([
             'message' => ['id' => 95, 'status' => 'failed'],

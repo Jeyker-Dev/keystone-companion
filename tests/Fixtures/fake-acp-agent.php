@@ -359,6 +359,8 @@ while (($line = fgets(STDIN)) !== false) {
 
         if ($scenario === 'ask_permission') {
             $pendingPermissionPromptId = $id;
+            $permTitle = getenv('FAKE_ACP_PERMISSION_TITLE') ?: 'Run shell command';
+            $permKind = getenv('FAKE_ACP_PERMISSION_KIND') ?: 'execute';
             $send([
                 'jsonrpc' => '2.0',
                 'id' => 'ask-perm-1',
@@ -366,8 +368,8 @@ while (($line = fgets(STDIN)) !== false) {
                 'params' => [
                     'sessionId' => $sessionId,
                     'toolCall' => [
-                        'title' => 'Run shell command',
-                        'kind' => 'execute',
+                        'title' => $permTitle,
+                        'kind' => $permKind,
                     ],
                     'options' => [
                         ['optionId' => 'allow-cmd', 'name' => 'Allow once', 'kind' => 'allow_once'],
