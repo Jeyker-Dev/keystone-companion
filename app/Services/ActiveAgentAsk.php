@@ -1,0 +1,341 @@
+<?php
+
+namespace App\Services;
+
+use App\Contracts\Clock;
+use App\Exceptions\ServerRequestException;
+use App\Services\Acp\AcpClient;
+use App\Services\Acp\AcpPermissionOptions;
+use App\Services\Acp\AcpSessionLifecycle;
+use App\Services\Acp\AgentEventMapper;
+use Carbon\CarbonImmutable;
+
+class ActiveAgentAsk
+{
+    public const int TIMEOUT_SECONDS = 300;
+
+    public const int CANCEL_GRACE_SECONDS = 5;
+
+    public const int MAX_CHUNK_BATCH_SIZE = 100;
+
+    public const int MAX_CHUNK_REQUEST_BYTES = 32768;
+
+    public const int MAX_FILES_READ = 50;
+
+    public const int MAX_FILE_PATH_LENGTH = 500;
+
+    public const int MAX_FAILURE_REASON_LENGTH = 1000;
+
+    public const int MAX_FINAL_FLUSH_ATTEMPTS = 3;
+
+    public const string TIMEOUT_FAILURE_REASON = 'The local agent timed out before finishing the reply.';
+
+    private const string REQUIRED_MODE_ID = 'plan';
+
+    private readonly AcpSessionLifecycle $lifecycle;
+
+    private readonly string $realRepoPath;
+
+    private readonly CarbonImmutable $startedAt;
+
+    private int $nextSequence = 1;
+
+    /** @var list<array{sequence: int, text: string}> */
+    private array $queuedChunks = [];
+
+    /** @var list<string> */
+    private array $filesRead = [];
+
+    private bool $cancelling = false;
+
+    private bool $timedOut = false;
+
+    private bool $chunkStreamRejected = false;
+
+    private ?CarbonImmutable $cancelRequestedAt = null;
+
+    private string $finalStatus = 'completed';
+
+    /** @var array<string, mixed>|null */
+    private ?array $usage = null;
+
+    private ?string $failureReason = null;
+
+    public function __construct(
+        public readonly int $messageId,
+        public readonly int $jobId,
+        public readonly int $projectId,
+        public readonly string $repoPath,
+        string $prompt,
+        private readonly AcpClient $acp,
+        private readonly AgentEventMapper $eventMapper,
+        private readonly KeystoneClient $client,
+        private readonly Clock $clock,
+        int $initialRequestId,
+    ) {
+        $resolvedRepo = realpath($repoPath);
+        $this->realRepoPath = $resolvedRepo !== false ? $resolvedRepo : $repoPath;
+        $this->startedAt = $clock->now();
+        $this->lifecycle = new AcpSessionLifecycle(
+            acp: $acp,
+            workingDirectory: $repoPath,
+            requiredModeId: self::REQUIRED_MODE_ID,
+            prompt: $prompt,
+            initialRequestId: $initialRequestId,
+        );
+    }
+
+    public function isFinished(): bool
+    {
+        return $this->lifecycle->isFinished();
+    }
+
+    public function pump(): void
+    {
+        if ($this->isFinished()) {
+            return;
+        }
+
+        $now = $this->clock->now();
+
+        if (! $this->cancelling && $this->startedAt->diffInSeconds($now) >= self::TIMEOUT_SECONDS) {
+            $this->beginTermination($now, self::TIMEOUT_FAILURE_REASON, timedOut: true);
+        }
+
+        if ($this->cancelling && $this->cancelRequestedAt !== null && $this->cancelRequestedAt->diffInSeconds($now) >= self::CANCEL_GRACE_SECONDS) {
+            $this->acp->stop();
+            $this->markFinished('failed', $this->failureReason ?? 'Ask was cancelled.');
+
+            return;
+        }
+
+        $pump = $this->acp->pump();
+
+        foreach ($pump->notifications as $notification) {
+            if (($notification['method'] ?? null) === 'session/update' && is_array($notification['params'] ?? null)) {
+                $this->handleSessionUpdate($notification['params']);
+            }
+        }
+
+        foreach ($pump->requests as $request) {
+            if (($request['method'] ?? null) === 'session/request_permission') {
+                $this->handlePermissionRequest($request);
+            }
+        }
+
+        foreach ($pump->responses as $response) {
+            $outcome = $this->lifecycle->handleRpcResponse($response, $this->cancelling);
+
+            if ($outcome !== null) {
+                $this->usage = $outcome['usage'] ?? $this->usage;
+
+                if ($this->timedOut || $this->cancelling) {
+                    $this->markFinished('failed', $this->failureReason ?? 'Ask was cancelled.');
+                } elseif ($outcome['status'] === 'cancelled') {
+                    $this->markFinished('failed', 'The local agent cancelled the reply.');
+                } else {
+                    $this->markFinished($outcome['status'], $outcome['failure_reason']);
+                }
+            }
+        }
+
+        if (! $this->isFinished() && ! $pump->running) {
+            if ($this->timedOut || $this->cancelling) {
+                $this->markFinished('failed', $this->failureReason ?? 'Ask was cancelled.');
+            } else {
+                $this->markFinished('failed', $this->lifecycle->unexpectedExitReason($pump));
+            }
+        }
+    }
+
+    public function flushChunks(string $serverUrl, string $token): void
+    {
+        if ($this->queuedChunks === []) {
+            return;
+        }
+
+        try {
+            BatchFlusher::flush(
+                $this->queuedChunks,
+                self::MAX_CHUNK_BATCH_SIZE,
+                fn (array $batch) => $this->client->appendAskChunks($serverUrl, $token, $this->messageId, $batch),
+                self::MAX_CHUNK_REQUEST_BYTES,
+                static fn (array $chunk): int => strlen($chunk['text']),
+            );
+        } catch (ServerRequestException $exception) {
+            // Non-transient 4xx errors (e.g. 409 already finished or 422 max size) stop streaming cleanly.
+            $this->chunkStreamRejected = true;
+            $this->queuedChunks = [];
+            $this->acp->stop();
+            $this->markFinished('failed', $exception->getMessage());
+        }
+    }
+
+    public function cancelGracefully(): void
+    {
+        if ($this->isFinished() || $this->cancelling) {
+            return;
+        }
+
+        $this->beginTermination($this->clock->now(), 'Companion stopped before the ask finished.');
+    }
+
+    /**
+     * @return array{status: string, failure_reason: ?string, files_read: list<string>}
+     */
+    public function finishAndReport(string $serverUrl, string $token): array
+    {
+        $this->acp->stop();
+
+        if (! $this->chunkStreamRejected) {
+            BatchFlusher::flushFinal(
+                $this->queuedChunks,
+                self::MAX_CHUNK_BATCH_SIZE,
+                self::MAX_FINAL_FLUSH_ATTEMPTS,
+                fn (array $batch) => $this->client->appendAskChunks($serverUrl, $token, $this->messageId, $batch),
+                self::MAX_CHUNK_REQUEST_BYTES,
+                static fn (array $chunk): int => strlen($chunk['text']),
+            );
+        }
+
+        $payload = [
+            'status' => $this->finalStatus,
+            'usage' => $this->usage,
+            'files_read' => $this->filesRead,
+        ];
+
+        if ($this->finalStatus === 'failed') {
+            $payload['failure_reason'] = $this->truncateReason($this->failureReason ?? 'The local agent failed to answer.');
+        }
+
+        try {
+            $this->client->finishAsk($serverUrl, $token, $this->messageId, $payload);
+        } catch (ServerRequestException $exception) {
+            if ($exception->isTransient()) {
+                throw $exception;
+            }
+        }
+
+        return [
+            'status' => $this->finalStatus,
+            'failure_reason' => $this->failureReason,
+            'files_read' => $this->filesRead,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $params
+     */
+    private function handleSessionUpdate(array $params): void
+    {
+        $text = $this->eventMapper->extractMessageChunkText($params);
+
+        if ($text !== null && $text !== '') {
+            $this->enqueueChunkText($text);
+
+            return;
+        }
+
+        foreach ($this->eventMapper->extractReadToolPaths($params) as $candidatePath) {
+            if (count($this->filesRead) >= self::MAX_FILES_READ) {
+                break;
+            }
+
+            $relative = RepoPathNormalizer::toRelative(
+                $candidatePath,
+                $this->repoPath,
+                $this->realRepoPath,
+                self::MAX_FILE_PATH_LENGTH,
+            );
+
+            if ($relative !== null && ! in_array($relative, $this->filesRead, true)) {
+                $this->filesRead[] = $relative;
+            }
+        }
+
+        $update = $params['update'] ?? null;
+        if (is_array($update) && ($update['sessionUpdate'] ?? null) === 'usage_update' && is_array($update['usage'] ?? null)) {
+            $this->usage = $update['usage'];
+        }
+    }
+
+    private function enqueueChunkText(string $text): void
+    {
+        $remaining = $text;
+
+        while ($remaining !== '') {
+            if (strlen($remaining) <= self::MAX_CHUNK_REQUEST_BYTES) {
+                $this->queuedChunks[] = [
+                    'sequence' => $this->nextSequence++,
+                    'text' => $remaining,
+                ];
+
+                break;
+            }
+
+            $slice = mb_strcut($remaining, 0, self::MAX_CHUNK_REQUEST_BYTES, 'UTF-8');
+
+            if ($slice === '') {
+                $slice = substr($remaining, 0, self::MAX_CHUNK_REQUEST_BYTES);
+            }
+
+            $this->queuedChunks[] = [
+                'sequence' => $this->nextSequence++,
+                'text' => $slice,
+            ];
+
+            $remaining = substr($remaining, strlen($slice));
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $request
+     */
+    private function handlePermissionRequest(array $request): void
+    {
+        $rawId = $request['id'] ?? null;
+
+        if (! is_string($rawId) && ! is_int($rawId)) {
+            return;
+        }
+
+        $params = is_array($request['params'] ?? null) ? $request['params'] : [];
+        $options = AcpPermissionOptions::parse($params);
+
+        $this->acp->sendResponse($rawId, AcpPermissionOptions::rejectOutcome($options));
+    }
+
+    private function beginTermination(CarbonImmutable $now, string $reason, bool $timedOut = false): void
+    {
+        $this->cancelling = true;
+        $this->timedOut = $this->timedOut || $timedOut;
+        $this->cancelRequestedAt = $now;
+        $this->failureReason = $reason;
+
+        try {
+            $this->lifecycle->sendCancel();
+            // Flush InputStream so the child receives session/cancel before termination.
+            $this->acp->pump();
+        } catch (\Throwable) {
+            // Best-effort cancellation notification before process termination.
+        }
+    }
+
+    private function markFinished(string $status, ?string $failureReason = null): void
+    {
+        $this->lifecycle->markFinished();
+        $this->finalStatus = $status;
+        $this->failureReason = $failureReason !== null ? $this->truncateReason($failureReason) : null;
+    }
+
+    private function truncateReason(string $reason): string
+    {
+        $trimmed = trim($reason);
+
+        if (mb_strlen($trimmed) <= self::MAX_FAILURE_REASON_LENGTH) {
+            return $trimmed;
+        }
+
+        return mb_substr($trimmed, 0, self::MAX_FAILURE_REASON_LENGTH);
+    }
+}

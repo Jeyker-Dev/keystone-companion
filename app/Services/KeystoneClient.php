@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Data\AgentRunDetailData;
+use App\Data\CompanionAskDetailData;
 use App\Data\CompanionJobData;
 use App\Data\DetectedAgentData;
 use App\Data\DeviceIdentityData;
@@ -410,6 +411,90 @@ class KeystoneClient
 
         if (! $response->successful()) {
             throw ServerRequestException::fromStatus($response->status(), "finishing agent run #{$runId}");
+        }
+    }
+
+    public function getAsk(string $serverUrl, string $token, int $messageId): CompanionAskDetailData
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->get("/api/companion/asks/{$messageId}"),
+            "fetching ask #{$messageId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if ($response->status() === 404) {
+            throw JobNotFoundException::forJob($messageId);
+        }
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "fetching ask #{$messageId}");
+        }
+
+        $ask = $response->json('ask');
+
+        if (! is_array($ask)
+            || ! isset($ask['id'], $ask['project_id'], $ask['project_context'], $ask['question'])
+        ) {
+            throw ServerRequestException::invalidPayload("fetching ask #{$messageId}");
+        }
+
+        $history = [];
+        foreach (is_array($ask['history'] ?? null) ? $ask['history'] : [] as $turn) {
+            if (! is_array($turn) || ! is_string($turn['role'] ?? null) || ! is_string($turn['content'] ?? null)) {
+                continue;
+            }
+
+            $history[] = [
+                'role' => $turn['role'],
+                'content' => $turn['content'],
+            ];
+        }
+
+        return new CompanionAskDetailData(
+            id: (int) $ask['id'],
+            conversationId: (int) ($ask['ai_conversation_id'] ?? 0),
+            projectId: (int) $ask['project_id'],
+            status: (string) ($ask['status'] ?? 'pending'),
+            projectContext: (string) $ask['project_context'],
+            history: $history,
+            question: (string) $ask['question'],
+        );
+    }
+
+    /**
+     * @param  list<array{sequence: int, text: string}>  $chunks
+     */
+    public function appendAskChunks(string $serverUrl, string $token, int $messageId, array $chunks): void
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/asks/{$messageId}/chunks", [
+                'chunks' => $chunks,
+            ]),
+            "appending chunks for ask #{$messageId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "appending chunks for ask #{$messageId}");
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     */
+    public function finishAsk(string $serverUrl, string $token, int $messageId, array $payload): void
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/asks/{$messageId}/finish", $payload),
+            "finishing ask #{$messageId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "finishing ask #{$messageId}");
         }
     }
 

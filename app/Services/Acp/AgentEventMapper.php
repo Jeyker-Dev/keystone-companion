@@ -61,6 +61,77 @@ class AgentEventMapper
     }
 
     /**
+     * Extract un-truncated text from an `agent_message_chunk` session/update payload.
+     *
+     * @param  array<string, mixed>  $params
+     */
+    public function extractMessageChunkText(array $params): ?string
+    {
+        $update = $params['update'] ?? null;
+
+        if (! is_array($update) || ($update['sessionUpdate'] ?? null) !== 'agent_message_chunk') {
+            return null;
+        }
+
+        if (is_string($update['text'] ?? null)) {
+            return $update['text'];
+        }
+
+        $contentText = $update['content']['text'] ?? null;
+
+        return is_string($contentText) ? $contentText : null;
+    }
+
+    /**
+     * Extract candidate file paths from a `read` tool_call or tool_call_update notification.
+     *
+     * @param  array<string, mixed>  $params
+     * @return list<string>
+     */
+    public function extractReadToolPaths(array $params): array
+    {
+        $update = $params['update'] ?? null;
+
+        if (! is_array($update)) {
+            return [];
+        }
+
+        $sessionUpdate = $update['sessionUpdate'] ?? null;
+
+        if ($sessionUpdate !== 'tool_call' && $sessionUpdate !== 'tool_call_update') {
+            return [];
+        }
+
+        if (($update['kind'] ?? null) !== 'read') {
+            return [];
+        }
+
+        $paths = [];
+
+        foreach (is_array($update['locations'] ?? null) ? $update['locations'] : [] as $location) {
+            if (is_array($location) && is_string($location['path'] ?? null)) {
+                $paths[] = $location['path'];
+            }
+        }
+
+        foreach (['rawInput', 'args'] as $inputKey) {
+            $input = $update[$inputKey] ?? null;
+
+            if (! is_array($input)) {
+                continue;
+            }
+
+            foreach (['path', 'Path', 'file_path', 'file'] as $field) {
+                if (is_string($input[$field] ?? null)) {
+                    $paths[] = $input[$field];
+                }
+            }
+        }
+
+        return $paths;
+    }
+
+    /**
      * @param  array<string, mixed>  $payload
      * @return array<string, mixed>
      */
