@@ -20,6 +20,14 @@ Make sure `~/.local/bin` is in your `PATH`, then verify:
 keystone-companion --version
 ```
 
+Typical setup flow:
+
+```sh
+keystone-companion pair
+keystone-companion link <project-id> /path/to/repo
+keystone-companion service install
+```
+
 ## Commands
 
 ### `pair`
@@ -32,6 +40,7 @@ keystone-companion pair
 
 - Prints an 8-character code (`XXXX-XXXX`) and a prefilled approval link.
 - Open the link while signed in to Keystone, verify your computer details, and click **Approve**.
+- On Linux and macOS in an interactive terminal, prompts to install and start the per-user background service automatically when you log in (pass `--no-service` to skip).
 - Override the server URL with `--server=https://your-keystone.example.com` or the `KEYSTONE_SERVER` environment variable.
 - Refuses to overwrite an existing pairing unless `--force` is passed.
 
@@ -69,9 +78,30 @@ Remove the local repository link for a Keystone project ID:
 keystone-companion unlink <project-id>
 ```
 
+### `service`
+
+Run Keystone Companion as a per-user background service so it starts automatically when you log in (never requires root or `sudo`):
+
+```sh
+keystone-companion service install
+keystone-companion service status
+keystone-companion service uninstall
+```
+
+- **`service install`:** Requires the computer to be paired first. Captures your current `PATH` (so `agy`, `git`, and `php` resolve under the service manager) and `KEYSTONE_COMPANION_CONFIG_DIR` if set, then writes and starts the user service:
+  - **Linux:** writes `$XDG_CONFIG_HOME/systemd/user/keystone-companion.service` (defaults to `~/.config/systemd/user/keystone-companion.service`) with `Restart=on-failure` and `RestartSec=10`, then runs `systemctl --user daemon-reload` and `systemctl --user enable --now keystone-companion.service`.
+  - **macOS:** writes `~/Library/LaunchAgents/dev.keystone.companion.plist` (`RunAtLoad`, `KeepAlive`) and loads it via `launchctl bootstrap gui/<uid>`.
+  - Re-running `service install` updates the unit/plist with the current executable path and restarts the service (useful after upgrading or moving the PHAR).
+- **`service status`:** Prints whether the service is installed and running, along with the unit/plist path (exits `0` when running, non-zero otherwise).
+- **`service uninstall`:** Stops and disables the user service and removes its unit/plist file (safe to run even if not installed).
+- **Reading logs:**
+  - **Linux:** `journalctl --user -u keystone-companion -f`
+  - **macOS:** `tail -f ~/Library/Logs/keystone-companion/companion.out.log ~/Library/Logs/keystone-companion/companion.err.log`
+- **Windows:** Running as a background service is supported on Linux (systemd) and macOS for now. On Windows, keep `keystone-companion run` open in a terminal instead.
+
 ### `status`
 
-Show the configured server URL, pairing status, device and user identity (via `/api/companion/me`), linked projects (with local path existence checks), and detected agent CLIs:
+Show the configured server URL, pairing status, background service state, device and user identity (via `/api/companion/me`), linked projects (with local path existence checks), and detected agent CLIs:
 
 ```sh
 keystone-companion status

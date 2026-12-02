@@ -2,6 +2,7 @@
 
 namespace App\Commands;
 
+use App\Contracts\ServiceManager;
 use App\Exceptions\ServerRequestException;
 use App\Exceptions\UnauthorizedDeviceException;
 use App\Services\AgentDetector;
@@ -13,12 +14,13 @@ class StatusCommand extends Command
 {
     protected $signature = 'status';
 
-    protected $description = 'Show pairing status, server connection, and detected agent CLIs';
+    protected $description = 'Show pairing status, server connection, background service, and detected agent CLIs';
 
     public function handle(
         ConfigStore $configStore,
         KeystoneClient $client,
         AgentDetector $agentDetector,
+        ServiceManager $serviceManager,
     ): int {
         $config = $configStore->load();
         $serverUrl = $config?->server ?? $configStore->resolveServerUrl();
@@ -26,6 +28,7 @@ class StatusCommand extends Command
         $this->line("Server: {$serverUrl}");
         $this->line('Paired: '.($config !== null ? 'Yes' : 'No'));
         $this->line("Config: {$configStore->path()}");
+        $this->line('Service: '.$this->formatServiceStatus($serviceManager));
 
         if ($config !== null) {
             try {
@@ -63,5 +66,17 @@ class StatusCommand extends Command
         }
 
         return self::SUCCESS;
+    }
+
+    private function formatServiceStatus(ServiceManager $serviceManager): string
+    {
+        $status = $serviceManager->status();
+
+        return match (true) {
+            ! $status->supported => 'Unsupported',
+            ! $status->installed => 'Not installed',
+            $status->running => 'Installed (running)',
+            default => 'Installed (not running)',
+        };
     }
 }
