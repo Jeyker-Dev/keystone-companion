@@ -8,6 +8,7 @@ use App\Data\CompanionJobData;
 use App\Data\DetectedAgentData;
 use App\Data\DeviceIdentityData;
 use App\Data\HeartbeatResponseData;
+use App\Data\JobsPollResponseData;
 use App\Data\PairingPollResultData;
 use App\Data\RunDecisionsData;
 use App\Data\RunPermissionDecisionData;
@@ -29,6 +30,8 @@ class KeystoneClient
     public const int REQUEST_TIMEOUT_SECONDS = 15;
 
     public const int DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15;
+
+    public const int DEFAULT_JOBS_POLL_INTERVAL_SECONDS = 3;
 
     public function __construct(
         private readonly HttpFactory $http,
@@ -166,24 +169,34 @@ class KeystoneClient
             throw ServerRequestException::invalidPayload('sending heartbeat');
         }
 
-        $rawJobs = is_array($body['jobs'] ?? null) ? $body['jobs'] : [];
-        $jobs = [];
-
-        foreach ($rawJobs as $rawJob) {
-            if (! is_array($rawJob) || ! isset($rawJob['id'], $rawJob['type'])) {
-                continue;
-            }
-
-            $jobs[] = new CompanionJobData(
-                id: (int) $rawJob['id'],
-                type: (string) $rawJob['type'],
-                payload: is_array($rawJob['payload'] ?? null) ? $rawJob['payload'] : [],
-            );
-        }
-
         return new HeartbeatResponseData(
             heartbeatInterval: max(1, (int) ($body['heartbeat_interval'] ?? self::DEFAULT_HEARTBEAT_INTERVAL_SECONDS)),
-            jobs: $jobs,
+            jobs: $this->parseJobs($body['jobs'] ?? null),
+        );
+    }
+
+    public function listJobs(string $serverUrl, string $token): JobsPollResponseData
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->get('/api/companion/jobs'),
+            'polling pending jobs',
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), 'polling pending jobs');
+        }
+
+        $body = $response->json();
+
+        if (! is_array($body)) {
+            throw ServerRequestException::invalidPayload('polling pending jobs');
+        }
+
+        return new JobsPollResponseData(
+            pollInterval: max(1, (int) ($body['poll_interval'] ?? self::DEFAULT_JOBS_POLL_INTERVAL_SECONDS)),
+            jobs: $this->parseJobs($body['jobs'] ?? null),
         );
     }
 
@@ -208,17 +221,13 @@ class KeystoneClient
             throw ServerRequestException::fromStatus($response->status(), "claiming job #{$jobId}");
         }
 
-        $job = $response->json('job');
+        $job = $this->parseJob($response->json('job'));
 
-        if (! is_array($job) || ! isset($job['id'], $job['type'])) {
+        if ($job === null) {
             throw ServerRequestException::invalidPayload("claiming job #{$jobId}");
         }
 
-        return new CompanionJobData(
-            id: (int) $job['id'],
-            type: (string) $job['type'],
-            payload: is_array($job['payload'] ?? null) ? $job['payload'] : [],
-        );
+        return $job;
     }
 
     /**
@@ -451,6 +460,8 @@ class KeystoneClient
             ];
         }
 
+        $previousAssistantMessageId = $ask['previous_assistant_message_id'] ?? null;
+
         return new CompanionAskDetailData(
             id: (int) $ask['id'],
             conversationId: (int) ($ask['ai_conversation_id'] ?? 0),
@@ -459,6 +470,9 @@ class KeystoneClient
             projectContext: (string) $ask['project_context'],
             history: $history,
             question: (string) $ask['question'],
+            previousAssistantMessageId: is_numeric($previousAssistantMessageId) && (int) $previousAssistantMessageId > 0
+                ? (int) $previousAssistantMessageId
+                : null,
         );
     }
 
@@ -496,6 +510,46 @@ class KeystoneClient
         if (! $response->successful()) {
             throw ServerRequestException::fromStatus($response->status(), "finishing ask #{$messageId}");
         }
+    }
+
+    /**
+     * @return list<CompanionJobData>
+     */
+    private function parseJobs(mixed $rawJobs): array
+    {
+        if (! is_array($rawJobs)) {
+            return [];
+        }
+
+        $jobs = [];
+
+        foreach ($rawJobs as $rawJob) {
+            $job = $this->parseJob($rawJob);
+
+            if ($job !== null) {
+                $jobs[] = $job;
+            }
+        }
+
+        return $jobs;
+    }
+
+    private function parseJob(mixed $rawJob): ?CompanionJobData
+    {
+        if (! is_array($rawJob) || ! isset($rawJob['id'], $rawJob['type'])) {
+            return null;
+        }
+
+        $createdAt = is_string($rawJob['created_at'] ?? null) && trim($rawJob['created_at']) !== ''
+            ? trim($rawJob['created_at'])
+            : null;
+
+        return new CompanionJobData(
+            id: (int) $rawJob['id'],
+            type: (string) $rawJob['type'],
+            payload: is_array($rawJob['payload'] ?? null) ? $rawJob['payload'] : [],
+            createdAt: $createdAt,
+        );
     }
 
     private function baseRequest(string $serverUrl): PendingRequest

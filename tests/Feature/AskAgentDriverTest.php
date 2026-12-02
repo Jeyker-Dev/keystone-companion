@@ -113,8 +113,18 @@ beforeEach(function (): void {
         }
 
         $lines = file($this->logFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+        $entries = array_map(static fn (string $line): array => json_decode($line, true, 512, JSON_THROW_ON_ERROR), $lines);
 
-        return array_map(static fn (string $line): array => json_decode($line, true, 512, JSON_THROW_ON_ERROR), $lines);
+        $probePids = collect($entries)
+            ->where('event', 'started')
+            ->filter(fn (array $e): bool => str_contains((string) ($e['cwd'] ?? ''), 'keystone-model-probe-'))
+            ->pluck('pid')
+            ->all();
+
+        return collect($entries)
+            ->reject(fn (array $e): bool => in_array($e['pid'] ?? null, $probePids, true))
+            ->values()
+            ->all();
     };
 });
 
