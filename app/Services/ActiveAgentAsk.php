@@ -30,13 +30,19 @@ class ActiveAgentAsk
 
     public const string TIMEOUT_FAILURE_REASON = 'The local agent timed out before finishing the reply.';
 
-    private const string REQUIRED_MODE_ID = 'plan';
+    public const string REQUIRED_MODE_ID = 'plan';
 
     private readonly AcpSessionLifecycle $lifecycle;
 
     private readonly string $realRepoPath;
 
     private readonly CarbonImmutable $startedAt;
+
+    private readonly CarbonImmutable $setupStartedAt;
+
+    private ?CarbonImmutable $promptSentAt = null;
+
+    private ?CarbonImmutable $finishedAt = null;
 
     private int $nextSequence = 1;
 
@@ -72,17 +78,36 @@ class ActiveAgentAsk
         private readonly KeystoneClient $client,
         private readonly Clock $clock,
         int $initialRequestId,
+        public readonly int $conversationId = 0,
+        private readonly ?string $requestedModelId = null,
+        private readonly ?int $pickupMs = null,
+        ?CarbonImmutable $setupStartedAt = null,
+        ?string $existingSessionId = null,
+        ?string $initialPhase = null,
+        ?string $initialModelId = null,
+        ?string $defaultModelId = null,
     ) {
         $resolvedRepo = realpath($repoPath);
         $this->realRepoPath = $resolvedRepo !== false ? $resolvedRepo : $repoPath;
         $this->startedAt = $clock->now();
+        $this->setupStartedAt = $setupStartedAt ?? $this->startedAt;
         $this->lifecycle = new AcpSessionLifecycle(
             acp: $acp,
             workingDirectory: $repoPath,
             requiredModeId: self::REQUIRED_MODE_ID,
             prompt: $prompt,
             initialRequestId: $initialRequestId,
+            requestedModelId: $requestedModelId,
+            stopOnComplete: false,
+            existingSessionId: $existingSessionId,
+            initialPhase: $initialPhase,
+            initialModelId: $initialModelId,
+            defaultModelId: $defaultModelId,
         );
+
+        if ($this->lifecycle->isPrompting()) {
+            $this->promptSentAt = $this->clock->now();
+        }
     }
 
     public function isFinished(): bool
@@ -124,7 +149,12 @@ class ActiveAgentAsk
         }
 
         foreach ($pump->responses as $response) {
+            $wasPrompting = $this->lifecycle->isPrompting();
             $outcome = $this->lifecycle->handleRpcResponse($response, $this->cancelling);
+
+            if (! $wasPrompting && $this->lifecycle->isPrompting()) {
+                $this->promptSentAt = $this->clock->now();
+            }
 
             if ($outcome !== null) {
                 $this->usage = $outcome['usage'] ?? $this->usage;
@@ -185,7 +215,9 @@ class ActiveAgentAsk
      */
     public function finishAndReport(string $serverUrl, string $token): array
     {
-        $this->acp->stop();
+        if (! $this->canStayWarm()) {
+            $this->acp->stop();
+        }
 
         if (! $this->chunkStreamRejected) {
             BatchFlusher::flushFinal(
@@ -198,15 +230,7 @@ class ActiveAgentAsk
             );
         }
 
-        $payload = [
-            'status' => $this->finalStatus,
-            'usage' => $this->usage,
-            'files_read' => $this->filesRead,
-        ];
-
-        if ($this->finalStatus === 'failed') {
-            $payload['failure_reason'] = $this->truncateReason($this->failureReason ?? 'The local agent failed to answer.');
-        }
+        $payload = $this->buildFinishPayload();
 
         try {
             $this->client->finishAsk($serverUrl, $token, $this->messageId, $payload);
@@ -221,6 +245,73 @@ class ActiveAgentAsk
             'failure_reason' => $this->failureReason,
             'files_read' => $this->filesRead,
         ];
+    }
+
+    public function takeWarmSession(CarbonImmutable $now): ?WarmAskSession
+    {
+        $sessionId = $this->lifecycle->sessionId();
+
+        if (! $this->canStayWarm() || $sessionId === null || $this->conversationId <= 0) {
+            $this->acp->stop();
+
+            return null;
+        }
+
+        return new WarmAskSession(
+            conversationId: $this->conversationId,
+            projectId: $this->projectId,
+            repoPath: $this->realRepoPath,
+            modeId: self::REQUIRED_MODE_ID,
+            acp: $this->acp,
+            sessionId: $sessionId,
+            defaultModelId: $this->lifecycle->defaultModelId(),
+            currentModelId: $this->lifecycle->currentModelId(),
+            lastCompletedMessageId: $this->messageId,
+            lastUsedAt: $now,
+        );
+    }
+
+    private function canStayWarm(): bool
+    {
+        return $this->finalStatus === 'completed'
+            && ! $this->cancelling
+            && ! $this->timedOut
+            && ! $this->chunkStreamRejected
+            && $this->lifecycle->sessionId() !== null
+            && $this->acp->isRunning();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function buildFinishPayload(): array
+    {
+        $payload = [
+            'status' => $this->finalStatus,
+            'usage' => $this->usage,
+            'files_read' => $this->filesRead,
+        ];
+
+        $modelUsed = $this->lifecycle->currentModelId();
+        if ($modelUsed !== null && $modelUsed !== '') {
+            $payload['model_used'] = $modelUsed;
+        }
+
+        if ($this->pickupMs !== null) {
+            $payload['pickup_ms'] = $this->pickupMs;
+        }
+
+        if ($this->promptSentAt !== null) {
+            $payload['setup_ms'] = (int) max(0, round($this->setupStartedAt->diffInMilliseconds($this->promptSentAt)));
+            $finishedAt = $this->finishedAt ?? $this->clock->now();
+            $payload['answer_ms'] = (int) max(0, round($this->promptSentAt->diffInMilliseconds($finishedAt)));
+        }
+
+        if ($this->finalStatus === 'failed') {
+            $payload['failure_reason'] = $this->truncateReason($this->failureReason ?? 'The local agent failed to answer.');
+        }
+
+        return $payload;
     }
 
     /**
@@ -324,8 +415,13 @@ class ActiveAgentAsk
     private function markFinished(string $status, ?string $failureReason = null): void
     {
         $this->lifecycle->markFinished();
+        $this->finishedAt ??= $this->clock->now();
         $this->finalStatus = $status;
         $this->failureReason = $failureReason !== null ? $this->truncateReason($failureReason) : null;
+
+        if ($status !== 'completed') {
+            $this->acp->stop();
+        }
     }
 
     private function truncateReason(string $reason): string

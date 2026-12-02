@@ -14,12 +14,14 @@ use App\Exceptions\UnauthorizedDeviceException;
 use App\Services\ActiveAgentAsk;
 use App\Services\ActiveAgentRun;
 use App\Services\AgentDetector;
+use App\Services\AgentModelDiscovery;
 use App\Services\AgentRunStarter;
 use App\Services\AskAgentStarter;
 use App\Services\CompanionVersion;
 use App\Services\ConfigStore;
 use App\Services\JobRunner;
 use App\Services\KeystoneClient;
+use App\Services\WarmAskSession;
 use Carbon\CarbonImmutable;
 use LaravelZero\Framework\Commands\Command;
 
@@ -44,6 +46,7 @@ class RunCommand extends Command
         ConfigStore $configStore,
         KeystoneClient $client,
         AgentDetector $agentDetector,
+        AgentModelDiscovery $modelDiscovery,
         JobRunner $jobRunner,
         AgentRunStarter $agentRunStarter,
         AskAgentStarter $askAgentStarter,
@@ -68,149 +71,289 @@ class RunCommand extends Command
 
         $version = CompanionVersion::current();
         $heartbeatInterval = KeystoneClient::DEFAULT_HEARTBEAT_INTERVAL_SECONDS;
-        $consecutiveErrors = 0;
+        $jobsPollInterval = KeystoneClient::DEFAULT_JOBS_POLL_INTERVAL_SECONDS;
+        $consecutiveHeartbeatErrors = 0;
+        $consecutiveJobsPollErrors = 0;
         $heartbeatCycles = 0;
 
         $activeRun = null;
         $activeAsk = null;
+        $warmAskSession = null;
         $nextHeartbeatAt = $clock->now();
+        $nextJobsPollAt = $clock->now()->addSeconds($jobsPollInterval);
         $nextRunPollAt = $clock->now();
         $nextAskPollAt = $clock->now();
 
         $this->info("Keystone Companion v{$version} connected to {$config->server}. Press Ctrl+C to stop.");
 
-        while (true) {
-            $now = $clock->now();
+        try {
+            while (true) {
+                $now = $clock->now();
 
-            if ($this->shouldStop) {
+                if ($this->shouldStop) {
+                    if ($activeRun instanceof ActiveAgentRun) {
+                        $activeRun->cancelGracefully();
+                    }
+
+                    if ($activeAsk instanceof ActiveAgentAsk) {
+                        $activeAsk->cancelGracefully();
+                    }
+
+                    $modelDiscovery->stopProbe();
+
+                    if ($warmAskSession instanceof WarmAskSession) {
+                        $warmAskSession->close();
+                        $warmAskSession = null;
+                    }
+
+                    if ($activeRun === null && $activeAsk === null) {
+                        break;
+                    }
+                }
+
+                $modelDiscovery->pump();
+
+                if ($warmAskSession instanceof WarmAskSession && $activeAsk === null) {
+                    if (! $warmAskSession->isAlive() || $warmAskSession->isExpired($now, AskAgentStarter::WARM_IDLE_TIMEOUT_SECONDS)) {
+                        $warmAskSession->close();
+                        $warmAskSession = null;
+                    }
+                }
+
                 if ($activeRun instanceof ActiveAgentRun) {
-                    $activeRun->cancelGracefully();
+                    try {
+                        $activeRun = $this->tickActiveRun($activeRun, $config, $now, $nextRunPollAt, $clock);
+                    } catch (UnauthorizedDeviceException $exception) {
+                        $activeRun->cancelGracefully();
+                        $activeAsk?->cancelGracefully();
+                        $this->error($exception->getMessage());
+
+                        return self::FAILURE;
+                    } catch (ServerRequestException $exception) {
+                        $this->warn("Active run sync issue ({$exception->getMessage()}).");
+                    }
                 }
 
                 if ($activeAsk instanceof ActiveAgentAsk) {
-                    $activeAsk->cancelGracefully();
+                    try {
+                        $activeAsk = $this->tickActiveAsk($activeAsk, $config, $now, $nextAskPollAt, $clock, $warmAskSession);
+                    } catch (UnauthorizedDeviceException $exception) {
+                        $activeRun?->cancelGracefully();
+                        $activeAsk->cancelGracefully();
+                        $this->error($exception->getMessage());
+
+                        return self::FAILURE;
+                    } catch (ServerRequestException $exception) {
+                        $this->warn("Active ask sync issue ({$exception->getMessage()}).");
+                    }
                 }
 
-                if ($activeRun === null && $activeAsk === null) {
+                if ($this->shouldStop && $activeRun === null && $activeAsk === null) {
                     break;
                 }
-            }
 
-            if ($activeRun instanceof ActiveAgentRun) {
-                try {
-                    $activeRun = $this->tickActiveRun($activeRun, $config, $now, $nextRunPollAt, $clock);
-                } catch (UnauthorizedDeviceException $exception) {
-                    $activeRun->cancelGracefully();
-                    $activeAsk?->cancelGracefully();
-                    $this->error($exception->getMessage());
+                $now = $clock->now();
 
-                    return self::FAILURE;
-                } catch (ServerRequestException $exception) {
-                    $this->warn("Active run sync issue ({$exception->getMessage()}).");
-                }
-            }
+                if ($now->gte($nextHeartbeatAt)) {
+                    $heartbeatCycles++;
+                    $config = $configStore->load() ?? $config;
 
-            if ($activeAsk instanceof ActiveAgentAsk) {
-                try {
-                    $activeAsk = $this->tickActiveAsk($activeAsk, $config, $now, $nextAskPollAt, $clock);
-                } catch (UnauthorizedDeviceException $exception) {
-                    $activeRun?->cancelGracefully();
-                    $activeAsk->cancelGracefully();
-                    $this->error($exception->getMessage());
+                    try {
+                        $agents = $agentDetector->detect();
+                        $modelDiscovery->maybeStartProbe($agents);
+                        $modelDiscovery->pump();
+                        $agents = $modelDiscovery->enrichDetectedAgents($agents);
 
-                    return self::FAILURE;
-                } catch (ServerRequestException $exception) {
-                    $this->warn("Active ask sync issue ({$exception->getMessage()}).");
-                }
-            }
+                        $heartbeat = $client->heartbeat(
+                            $config->server,
+                            $config->token,
+                            $version,
+                            $agents,
+                            $config->linkedProjectIds(),
+                        );
 
-            if ($this->shouldStop && $activeRun === null && $activeAsk === null) {
-                break;
-            }
+                        $consecutiveHeartbeatErrors = 0;
+                        $heartbeatInterval = $heartbeat->heartbeatInterval;
+                        $nowAfterHeartbeat = $clock->now();
+                        $nextHeartbeatAt = $nowAfterHeartbeat->addSeconds($heartbeatInterval);
+                        $nextJobsPollAt = $nowAfterHeartbeat->addSeconds($jobsPollInterval);
 
-            $now = $clock->now();
-            $sleepSeconds = $heartbeatInterval;
+                        $this->dispatchPendingJobs(
+                            jobs: $heartbeat->jobs,
+                            client: $client,
+                            agentRunStarter: $agentRunStarter,
+                            askAgentStarter: $askAgentStarter,
+                            jobRunner: $jobRunner,
+                            config: $config,
+                            version: $version,
+                            clock: $clock,
+                            activeRun: $activeRun,
+                            activeAsk: $activeAsk,
+                            warmAskSession: $warmAskSession,
+                            nextRunPollAt: $nextRunPollAt,
+                            nextAskPollAt: $nextAskPollAt,
+                        );
+                    } catch (UnauthorizedDeviceException $exception) {
+                        $activeRun?->cancelGracefully();
+                        $activeAsk?->cancelGracefully();
+                        $this->error($exception->getMessage());
 
-            if ($now->gte($nextHeartbeatAt)) {
-                $heartbeatCycles++;
-                $config = $configStore->load() ?? $config;
+                        return self::FAILURE;
+                    } catch (ServerRequestException $exception) {
+                        $consecutiveHeartbeatErrors++;
+                        $backoffSeconds = $this->backoffSeconds($consecutiveHeartbeatErrors);
+                        $nextHeartbeatAt = $clock->now()->addSeconds($backoffSeconds);
 
-                try {
-                    $agents = $agentDetector->detect();
-                    $heartbeat = $client->heartbeat(
-                        $config->server,
-                        $config->token,
-                        $version,
-                        $agents,
-                        $config->linkedProjectIds(),
-                    );
-
-                    $consecutiveErrors = 0;
-                    $heartbeatInterval = $heartbeat->heartbeatInterval;
-                    $sleepSeconds = $heartbeatInterval;
-                    $nextHeartbeatAt = $clock->now()->addSeconds($heartbeatInterval);
-
-                    foreach ($heartbeat->jobs as $pendingJob) {
-                        if ($this->shouldStop) {
-                            break;
+                        if ($nextJobsPollAt->lt($nextHeartbeatAt)) {
+                            $nextJobsPollAt = $nextHeartbeatAt;
                         }
 
-                        if ($pendingJob->type === JobType::AgentRun->value) {
-                            if ($activeRun !== null) {
-                                continue;
-                            }
-
-                            $activeRun = $this->startAgentRunJob($client, $agentRunStarter, $config, $pendingJob);
-                            if ($activeRun !== null) {
-                                $nextRunPollAt = $clock->now();
-                            }
-
-                            continue;
-                        }
-
-                        if ($pendingJob->type === JobType::AskAgent->value) {
-                            if ($activeAsk !== null) {
-                                continue;
-                            }
-
-                            $activeAsk = $this->startAskAgentJob($client, $askAgentStarter, $config, $pendingJob);
-                            if ($activeAsk !== null) {
-                                $nextAskPollAt = $clock->now();
-                            }
-
-                            continue;
-                        }
-
-                        $this->handleSyncJob($client, $jobRunner, $config->server, $config->token, $pendingJob, $version);
+                        $this->warn("Connection issue ({$exception->getMessage()}). Retrying in {$backoffSeconds}s...");
                     }
-                } catch (UnauthorizedDeviceException $exception) {
-                    $activeRun?->cancelGracefully();
-                    $activeAsk?->cancelGracefully();
-                    $this->error($exception->getMessage());
+                }
 
-                    return self::FAILURE;
-                } catch (ServerRequestException $exception) {
-                    $consecutiveErrors++;
-                    $sleepSeconds = $this->backoffSeconds($consecutiveErrors);
-                    $nextHeartbeatAt = $clock->now()->addSeconds($sleepSeconds);
-                    $this->warn("Connection issue ({$exception->getMessage()}). Retrying in {$sleepSeconds}s...");
+                $now = $clock->now();
+                $shouldExitWhenIdle = $this->shouldStop || ($maxCycles !== null && $heartbeatCycles >= $maxCycles);
+
+                if ($activeRun === null && $activeAsk === null && ! $shouldExitWhenIdle && $now->gte($nextJobsPollAt)) {
+                    try {
+                        $poll = $client->listJobs($config->server, $config->token);
+                        $consecutiveJobsPollErrors = 0;
+                        $jobsPollInterval = $poll->pollInterval;
+                        $nextJobsPollAt = $clock->now()->addSeconds($jobsPollInterval);
+
+                        $this->dispatchPendingJobs(
+                            jobs: $poll->jobs,
+                            client: $client,
+                            agentRunStarter: $agentRunStarter,
+                            askAgentStarter: $askAgentStarter,
+                            jobRunner: $jobRunner,
+                            config: $config,
+                            version: $version,
+                            clock: $clock,
+                            activeRun: $activeRun,
+                            activeAsk: $activeAsk,
+                            warmAskSession: $warmAskSession,
+                            nextRunPollAt: $nextRunPollAt,
+                            nextAskPollAt: $nextAskPollAt,
+                        );
+                    } catch (UnauthorizedDeviceException $exception) {
+                        $this->error($exception->getMessage());
+
+                        return self::FAILURE;
+                    } catch (ServerRequestException $exception) {
+                        $consecutiveJobsPollErrors++;
+                        $backoffSeconds = $this->backoffSeconds($consecutiveJobsPollErrors);
+                        $nextJobsPollAt = $clock->now()->addSeconds($backoffSeconds);
+                        $this->warn("Job poll issue ({$exception->getMessage()}). Retrying in {$backoffSeconds}s...");
+                    }
+                }
+
+                if ($activeRun === null && $activeAsk === null && ($this->shouldStop || ($maxCycles !== null && $heartbeatCycles >= $maxCycles))) {
+                    break;
+                }
+
+                if ($activeRun !== null || $activeAsk !== null || $modelDiscovery->isProbing()) {
+                    $sleeper->sleepMilliseconds(self::ACTIVE_PUMP_INTERVAL_MILLISECONDS, fn (): bool => $this->shouldStop);
+                } else {
+                    $sleepSeconds = $this->computeIdleSleepSeconds(
+                        now: $clock->now(),
+                        nextHeartbeatAt: $nextHeartbeatAt,
+                        nextJobsPollAt: $nextJobsPollAt,
+                        warmAskSession: $warmAskSession,
+                    );
+                    $sleeper->sleep($sleepSeconds, fn (): bool => $this->shouldStop);
                 }
             }
+        } finally {
+            $modelDiscovery->stopProbe();
 
-            if ($activeRun === null && $activeAsk === null && ($this->shouldStop || ($maxCycles !== null && $heartbeatCycles >= $maxCycles))) {
-                break;
-            }
-
-            if ($activeRun !== null || $activeAsk !== null) {
-                $sleeper->sleepMilliseconds(self::ACTIVE_PUMP_INTERVAL_MILLISECONDS, fn (): bool => $this->shouldStop);
-            } else {
-                $sleeper->sleep($sleepSeconds, fn (): bool => $this->shouldStop);
+            if ($warmAskSession instanceof WarmAskSession) {
+                $warmAskSession->close();
+                $warmAskSession = null;
             }
         }
 
         $this->info('Keystone Companion stopped.');
 
         return self::SUCCESS;
+    }
+
+    /**
+     * @param  list<CompanionJobData>  $jobs
+     */
+    private function dispatchPendingJobs(
+        array $jobs,
+        KeystoneClient $client,
+        AgentRunStarter $agentRunStarter,
+        AskAgentStarter $askAgentStarter,
+        JobRunner $jobRunner,
+        CompanionConfigData $config,
+        string $version,
+        Clock $clock,
+        ?ActiveAgentRun &$activeRun,
+        ?ActiveAgentAsk &$activeAsk,
+        ?WarmAskSession &$warmAskSession,
+        CarbonImmutable &$nextRunPollAt,
+        CarbonImmutable &$nextAskPollAt,
+    ): void {
+        foreach ($jobs as $pendingJob) {
+            if ($this->shouldStop) {
+                break;
+            }
+
+            if ($pendingJob->type === JobType::AgentRun->value) {
+                if ($activeRun !== null) {
+                    continue;
+                }
+
+                $activeRun = $this->startAgentRunJob($client, $agentRunStarter, $config, $pendingJob);
+                if ($activeRun !== null) {
+                    $nextRunPollAt = $clock->now();
+                }
+
+                continue;
+            }
+
+            if ($pendingJob->type === JobType::AskAgent->value) {
+                if ($activeAsk !== null) {
+                    continue;
+                }
+
+                $activeAsk = $this->startAskAgentJob($client, $askAgentStarter, $config, $pendingJob, $warmAskSession);
+                if ($activeAsk !== null) {
+                    $nextAskPollAt = $clock->now();
+                }
+
+                continue;
+            }
+
+            $this->handleSyncJob($client, $jobRunner, $config->server, $config->token, $pendingJob, $version);
+        }
+    }
+
+    private function computeIdleSleepSeconds(
+        CarbonImmutable $now,
+        CarbonImmutable $nextHeartbeatAt,
+        CarbonImmutable $nextJobsPollAt,
+        ?WarmAskSession $warmAskSession,
+    ): int {
+        $nextWakeAt = $nextHeartbeatAt;
+
+        if ($nextJobsPollAt->lt($nextWakeAt)) {
+            $nextWakeAt = $nextJobsPollAt;
+        }
+
+        if ($warmAskSession instanceof WarmAskSession) {
+            $warmExpiresAt = $warmAskSession->expiresAt(AskAgentStarter::WARM_IDLE_TIMEOUT_SECONDS);
+            if ($warmExpiresAt->lt($nextWakeAt)) {
+                $nextWakeAt = $warmExpiresAt;
+            }
+        }
+
+        $diffMs = $now->diffInMilliseconds($nextWakeAt);
+
+        return max(1, (int) ceil(max(0.0, $diffMs) / 1000.0));
     }
 
     private function tickActiveRun(
@@ -244,6 +387,7 @@ class RunCommand extends Command
         CarbonImmutable $now,
         CarbonImmutable &$nextAskPollAt,
         Clock $clock,
+        ?WarmAskSession &$warmAskSession,
     ): ?ActiveAgentAsk {
         $activeAsk->pump();
 
@@ -255,6 +399,7 @@ class RunCommand extends Command
         if ($activeAsk->isFinished()) {
             $summary = $activeAsk->finishAndReport($config->server, $config->token);
             $this->reportAskOutcome($activeAsk->messageId, $summary);
+            $warmAskSession = $activeAsk->takeWarmSession($clock->now());
 
             return null;
         }
@@ -292,6 +437,7 @@ class RunCommand extends Command
         AskAgentStarter $starter,
         CompanionConfigData $config,
         CompanionJobData $pendingJob,
+        ?WarmAskSession &$warmAskSession,
     ): ?ActiveAgentAsk {
         $claimedJob = $this->claimJobSafely($client, $config->server, $config->token, $pendingJob);
 
@@ -299,7 +445,7 @@ class RunCommand extends Command
             return null;
         }
 
-        $activeAsk = $starter->start($config, $claimedJob);
+        $activeAsk = $starter->start($config, $claimedJob, $warmAskSession);
 
         if ($activeAsk === null) {
             $this->warn("Ask job #{$claimedJob->id} failed before launch.");

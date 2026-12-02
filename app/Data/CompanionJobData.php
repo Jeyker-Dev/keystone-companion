@@ -11,5 +11,6 @@ readonly class CompanionJobData
         public int $id,
         public string $type,
         public array $payload,
+        public ?string $createdAt = null,
     ) {}
 }

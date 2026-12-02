@@ -15,5 +15,6 @@ readonly class CompanionAskDetailData
         public string $projectContext,
         public array $history,
         public string $question,
+        public ?int $previousAssistantMessageId = null,
     ) {}
 }

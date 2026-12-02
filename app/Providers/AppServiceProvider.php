@@ -8,6 +8,7 @@ use App\Contracts\ServiceManager;
 use App\Contracts\Sleeper;
 use App\Contracts\Terminal;
 use App\Services\AgentDetector;
+use App\Services\AgentModelDiscovery;
 use App\Services\ConfigStore;
 use App\Services\Service\ServiceDefinitionResolver;
 use App\Services\Service\ServiceManagerFactory;
@@ -30,6 +31,7 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(HttpFactory::class, static fn (): HttpFactory => new HttpFactory);
         $this->app->singleton(ConfigStore::class);
         $this->app->singleton(AgentDetector::class);
+        $this->app->singleton(AgentModelDiscovery::class);
         $this->app->singleton(Clock::class, SystemClock::class);
         $this->app->singleton(Sleeper::class, SystemSleeper::class);
         $this->app->singleton(ProcessRunner::class, SymfonyProcessRunner::class);

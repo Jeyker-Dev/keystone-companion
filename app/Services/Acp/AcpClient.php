@@ -134,6 +134,11 @@ class AcpClient
         );
     }
 
+    public function isRunning(): bool
+    {
+        return $this->process !== null && $this->process->isRunning();
+    }
+
     public function stop(): void
     {
         if ($this->inputStream !== null && ! $this->inputStream->isClosed()) {

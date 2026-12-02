@@ -5,11 +5,21 @@ declare(strict_types=1);
 $scenario = getenv('FAKE_ACP_SCENARIO') ?: 'success';
 $logFile = getenv('FAKE_ACP_LOG') ?: null;
 $worktreeFile = getenv('FAKE_ACP_TOUCH_FILE') ?: null;
+$rawModels = getenv('FAKE_ACP_MODELS') ?: null;
+$setModelError = getenv('FAKE_ACP_SET_MODEL_ERROR') === '1';
+$crashOnPrompt = is_numeric(getenv('FAKE_ACP_CRASH_ON_PROMPT')) ? (int) getenv('FAKE_ACP_CRASH_ON_PROMPT') : null;
+$crashOnceFile = getenv('FAKE_ACP_CRASH_ONCE_FILE') ?: null;
+$exitAfterPrompt = is_numeric(getenv('FAKE_ACP_EXIT_AFTER_PROMPT')) ? (int) getenv('FAKE_ACP_EXIT_AFTER_PROMPT') : null;
+$hangOnProbe = getenv('FAKE_ACP_HANG_ON_PROBE') === '1';
+$crashOnProbe = getenv('FAKE_ACP_CRASH_ON_PROBE') === '1';
+$isProbeProcess = str_contains((string) getcwd(), 'keystone-model-probe-');
 
 $log = static function (array $entry) use ($logFile): void {
     if (! is_string($logFile) || $logFile === '') {
         return;
     }
+
+    $entry['pid'] = getmypid();
 
     file_put_contents(
         $logFile,
@@ -25,13 +35,14 @@ $send = static function (array $message): void {
 
 $log(['event' => 'started', 'argv' => array_slice($argv, 1), 'cwd' => getcwd()]);
 
-if ($scenario === 'crash_on_start') {
+if ($scenario === 'crash_on_start' || ($crashOnProbe && $isProbeProcess)) {
     fwrite(STDERR, "fatal: simulated crash on startup\n");
     exit(42);
 }
 
 $sessionId = 'sess-fake-1';
 $pendingPermissionPromptId = null;
+$promptCount = 0;
 
 while (($line = fgets(STDIN)) !== false) {
     $trimmed = trim($line);
@@ -104,19 +115,33 @@ while (($line = fgets(STDIN)) !== false) {
     }
 
     if ($method === 'session/new') {
+        if ($hangOnProbe && $isProbeProcess) {
+            continue;
+        }
+
+        $newResult = [
+            'sessionId' => $sessionId,
+            'modes' => [
+                'currentModeId' => 'default',
+                'availableModes' => [
+                    ['id' => 'default'],
+                    ['id' => 'accept-edits'],
+                    ['id' => 'plan'],
+                ],
+            ],
+        ];
+
+        if (is_string($rawModels) && $rawModels !== '') {
+            $decodedModels = json_decode($rawModels, true);
+            if (is_array($decodedModels)) {
+                $newResult['models'] = $decodedModels;
+            }
+        }
+
         $send([
             'jsonrpc' => '2.0',
             'id' => $id,
-            'result' => [
-                'sessionId' => $sessionId,
-                'modes' => [
-                    'currentModeId' => 'default',
-                    'availableModes' => [
-                        ['id' => 'default'],
-                        ['id' => 'accept-edits'],
-                    ],
-                ],
-            ],
+            'result' => $newResult,
         ]);
 
         continue;
@@ -143,7 +168,42 @@ while (($line = fgets(STDIN)) !== false) {
         continue;
     }
 
+    if ($method === 'session/set_model') {
+        $requestedModelId = is_string($params['modelId'] ?? null) ? $params['modelId'] : 'unknown';
+
+        if ($setModelError || $scenario === 'set_model_error') {
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'error' => ['code' => -32602, 'message' => "Unknown model ID: {$requestedModelId}"],
+            ]);
+
+            continue;
+        }
+
+        $send([
+            'jsonrpc' => '2.0',
+            'id' => $id,
+            'result' => new stdClass,
+        ]);
+
+        continue;
+    }
+
     if ($method === 'session/prompt') {
+        $promptCount++;
+
+        if (is_string($crashOnceFile) && $crashOnceFile !== '' && ! is_file($crashOnceFile)) {
+            file_put_contents($crashOnceFile, "crashed\n");
+            fwrite(STDERR, "simulated crash on prompt {$promptCount}\n");
+            exit(1);
+        }
+
+        if ($crashOnPrompt !== null && $promptCount === $crashOnPrompt) {
+            fwrite(STDERR, "simulated crash on prompt {$promptCount}\n");
+            exit(1);
+        }
+
         if ($scenario === 'ask_success') {
             $send([
                 'jsonrpc' => '2.0',
@@ -202,6 +262,10 @@ while (($line = fgets(STDIN)) !== false) {
                     'usage' => ['input_tokens' => 300, 'output_tokens' => 45],
                 ],
             ]);
+
+            if ($exitAfterPrompt !== null && $promptCount === $exitAfterPrompt) {
+                exit(0);
+            }
 
             continue;
         }

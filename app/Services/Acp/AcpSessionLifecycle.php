@@ -10,15 +10,21 @@ class AcpSessionLifecycle
 
     public const string PHASE_SETTING_MODE = 'setting_mode';
 
+    public const string PHASE_SETTING_MODEL = 'setting_model';
+
     public const string PHASE_PROMPTING = 'prompting';
 
     public const string PHASE_FINISHED = 'finished';
 
-    private string $phase = self::PHASE_INITIALIZING;
+    private string $phase;
 
     private int $pendingRequestId;
 
-    private ?string $sessionId = null;
+    private ?string $sessionId;
+
+    private ?string $defaultModelId;
+
+    private ?string $currentModelId;
 
     public function __construct(
         private readonly AcpClient $acp,
@@ -26,8 +32,18 @@ class AcpSessionLifecycle
         private readonly string $requiredModeId,
         private readonly string $prompt,
         int $initialRequestId,
+        private readonly ?string $requestedModelId = null,
+        private readonly bool $stopOnComplete = true,
+        ?string $existingSessionId = null,
+        ?string $initialPhase = null,
+        ?string $initialModelId = null,
+        ?string $defaultModelId = null,
     ) {
         $this->pendingRequestId = $initialRequestId;
+        $this->sessionId = $existingSessionId;
+        $this->phase = $initialPhase ?? self::PHASE_INITIALIZING;
+        $this->currentModelId = $initialModelId;
+        $this->defaultModelId = $defaultModelId;
     }
 
     public function isFinished(): bool
@@ -38,6 +54,21 @@ class AcpSessionLifecycle
     public function isPrompting(): bool
     {
         return $this->phase === self::PHASE_PROMPTING;
+    }
+
+    public function sessionId(): ?string
+    {
+        return $this->sessionId;
+    }
+
+    public function currentModelId(): ?string
+    {
+        return $this->currentModelId;
+    }
+
+    public function defaultModelId(): ?string
+    {
+        return $this->defaultModelId;
     }
 
     public function markFinished(): void
@@ -75,6 +106,12 @@ class AcpSessionLifecycle
         $error = $response['error'] ?? null;
 
         if (is_array($error)) {
+            if ($this->phase === self::PHASE_SETTING_MODEL) {
+                $this->sendPrompt();
+
+                return null;
+            }
+
             $message = is_string($error['message'] ?? null) ? $error['message'] : 'unknown ACP error';
             $failedPhase = $this->phase;
             $this->acp->stop();
@@ -120,6 +157,7 @@ class AcpSessionLifecycle
             }
 
             $this->sessionId = $sessionId;
+            $this->captureInitialModel($result);
             $this->phase = self::PHASE_SETTING_MODE;
             $this->pendingRequestId = $this->acp->sendRequest('session/set_mode', [
                 'sessionId' => $this->sessionId,
@@ -130,13 +168,24 @@ class AcpSessionLifecycle
         }
 
         if ($this->phase === self::PHASE_SETTING_MODE) {
-            $this->phase = self::PHASE_PROMPTING;
-            $this->pendingRequestId = $this->acp->sendRequest('session/prompt', [
-                'sessionId' => $this->sessionId,
-                'prompt' => [
-                    ['type' => 'text', 'text' => $this->prompt],
-                ],
-            ]);
+            if ($this->requestedModelId !== null && $this->requestedModelId !== '') {
+                $this->phase = self::PHASE_SETTING_MODEL;
+                $this->pendingRequestId = $this->acp->sendRequest('session/set_model', [
+                    'sessionId' => $this->sessionId,
+                    'modelId' => $this->requestedModelId,
+                ]);
+
+                return null;
+            }
+
+            $this->sendPrompt();
+
+            return null;
+        }
+
+        if ($this->phase === self::PHASE_SETTING_MODEL) {
+            $this->currentModelId = $this->requestedModelId;
+            $this->sendPrompt();
 
             return null;
         }
@@ -144,11 +193,13 @@ class AcpSessionLifecycle
         if ($this->phase === self::PHASE_PROMPTING) {
             $stopReason = is_string($result['stopReason'] ?? null) ? $result['stopReason'] : 'end_turn';
             $usage = is_array($result['usage'] ?? null) ? $result['usage'] : null;
-
-            $this->acp->stop();
-            $this->markFinished();
-
             $status = $cancelling || $stopReason === 'cancelled' ? 'cancelled' : 'completed';
+
+            if ($this->stopOnComplete || $status !== 'completed') {
+                $this->acp->stop();
+            }
+
+            $this->markFinished();
 
             return [
                 'status' => $status,
@@ -169,5 +220,38 @@ class AcpSessionLifecycle
         return $stderr !== ''
             ? "Agent process exited unexpectedly (code {$code}): {$stderr}"
             : "Agent process exited unexpectedly (code {$code}).";
+    }
+
+    private function sendPrompt(): void
+    {
+        $this->phase = self::PHASE_PROMPTING;
+        $this->pendingRequestId = $this->acp->sendRequest('session/prompt', [
+            'sessionId' => $this->sessionId,
+            'prompt' => [
+                ['type' => 'text', 'text' => $this->prompt],
+            ],
+        ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $result
+     */
+    private function captureInitialModel(array $result): void
+    {
+        $models = $result['models'] ?? null;
+
+        if (! is_array($models)) {
+            return;
+        }
+
+        $rawCurrent = $models['currentModelId'] ?? null;
+
+        if (! is_string($rawCurrent) || trim($rawCurrent) === '') {
+            return;
+        }
+
+        $modelId = trim($rawCurrent);
+        $this->defaultModelId ??= $modelId;
+        $this->currentModelId ??= $modelId;
     }
 }
