@@ -270,6 +270,93 @@ while (($line = fgets(STDIN)) !== false) {
             continue;
         }
 
+        if ($scenario === 'ask_empty_then_answer') {
+            if ($promptCount === 1) {
+                $send([
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'update' => [
+                            'sessionUpdate' => 'agent_thought_chunk',
+                            'content' => ['type' => 'text', 'text' => 'Thinking before empty end_turn'],
+                        ],
+                    ],
+                ]);
+                $send([
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'update' => [
+                            'sessionUpdate' => 'tool_call',
+                            'toolCallId' => 'read-empty-1',
+                            'kind' => 'read',
+                            'title' => 'File README.md',
+                            'status' => 'completed',
+                            'locations' => [['path' => getcwd().DIRECTORY_SEPARATOR.'README.md']],
+                        ],
+                    ],
+                ]);
+                $send([
+                    'jsonrpc' => '2.0',
+                    'id' => $id,
+                    'result' => [
+                        'stopReason' => 'end_turn',
+                        'usage' => ['input_tokens' => 100, 'output_tokens' => 5],
+                    ],
+                ]);
+
+                continue;
+            }
+
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_message_chunk',
+                        'content' => ['type' => 'text', 'text' => 'Recovered answer from read files.'],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'result' => [
+                    'stopReason' => 'end_turn',
+                    'usage' => ['input_tokens' => 120, 'output_tokens' => 20],
+                ],
+            ]);
+
+            continue;
+        }
+
+        if ($scenario === 'ask_empty_twice') {
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_thought_chunk',
+                        'content' => ['type' => 'text', 'text' => "Thought on prompt {$promptCount}"],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'result' => [
+                    'stopReason' => 'end_turn',
+                    'usage' => ['input_tokens' => 80, 'output_tokens' => 0],
+                ],
+            ]);
+
+            continue;
+        }
+
         if ($scenario === 'ask_permission') {
             $pendingPermissionPromptId = $id;
             $send([

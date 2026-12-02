@@ -755,3 +755,116 @@ it('runs an ask concurrently with an active agent run, enforces one ask at a tim
     $gitStatus = trim((new Process(['git', '-C', $this->repoDir, 'status', '--porcelain']))->mustRun()->getOutput());
     expect($gitStatus)->toBe('');
 });
+
+it('sends one follow-up prompt in the same session when an ask turn ends with no text and completes with the follow-up answer', function (): void {
+    ($this->installAgy)('ask_empty_then_answer');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 310, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 94], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/310/claim' => Http::response([
+            'job' => ['id' => 310, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 94], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/94' => Http::response([
+            'ask' => [
+                'id' => 94,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'What does README say?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/94/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+        ], 201),
+        'https://keystone.test/api/companion/asks/94/finish' => Http::response([
+            'message' => ['id' => 94, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $prompts = collect(($this->readLog)())
+        ->where('event', 'received')
+        ->pluck('message')
+        ->filter(fn (array $m): bool => ($m['method'] ?? null) === 'session/prompt')
+        ->values();
+
+    expect($prompts)->toHaveCount(2)
+        ->and($prompts[1]['params']['sessionId'])->toBe($prompts[0]['params']['sessionId'])
+        ->and($prompts[1]['params']['prompt'][0]['text'])->toBe(
+            'Shell commands and tools were not available. Using only what you have already read (and more file reads if needed), write your answer to the question now.',
+        );
+
+    $chunkRequests = collect(Http::recorded())
+        ->map(fn (array $pair): Request => $pair[0])
+        ->filter(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/94/chunks')
+        ->values();
+
+    $combined = $chunkRequests->flatMap(fn (Request $r): array => $r['chunks'])->pluck('text')->implode('');
+    expect($combined)->toBe('Recovered answer from read files.');
+
+    Http::assertSent(function (Request $request): bool {
+        return $request->url() === 'https://keystone.test/api/companion/asks/94/finish'
+            && $request['status'] === 'completed'
+            && $request['files_read'] === ['README.md'];
+    });
+});
+
+it('marks the ask failed when the single empty-answer follow-up prompt also produces no text', function (): void {
+    ($this->installAgy)('ask_empty_twice');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 311, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 95], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/311/claim' => Http::response([
+            'job' => ['id' => 311, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 95], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/95' => Http::response([
+            'ask' => [
+                'id' => 95,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Why is it empty?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/95/finish' => Http::response([
+            'message' => ['id' => 95, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $prompts = collect(($this->readLog)())
+        ->where('event', 'received')
+        ->pluck('message')
+        ->filter(fn (array $m): bool => ($m['method'] ?? null) === 'session/prompt')
+        ->values();
+
+    expect($prompts)->toHaveCount(2);
+
+    Http::assertSent(function (Request $request): bool {
+        return $request->url() === 'https://keystone.test/api/companion/asks/95/finish'
+            && $request['status'] === 'failed'
+            && $request['failure_reason'] === 'The agent ended without an answer.';
+    });
+});

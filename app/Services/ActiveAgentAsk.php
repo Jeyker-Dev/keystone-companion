@@ -30,6 +30,10 @@ class ActiveAgentAsk
 
     public const string TIMEOUT_FAILURE_REASON = 'The local agent timed out before finishing the reply.';
 
+    public const string EMPTY_ANSWER_FOLLOWUP_PROMPT = 'Shell commands and tools were not available. Using only what you have already read (and more file reads if needed), write your answer to the question now.';
+
+    public const string EMPTY_ANSWER_FAILURE_REASON = 'The agent ended without an answer.';
+
     public const string REQUIRED_MODE_ID = 'plan';
 
     private readonly AcpSessionLifecycle $lifecycle;
@@ -53,6 +57,10 @@ class ActiveAgentAsk
     private array $filesRead = [];
 
     private bool $cancelling = false;
+
+    private bool $hasAnswerText = false;
+
+    private bool $emptyAnswerRetrySent = false;
 
     private bool $timedOut = false;
 
@@ -163,6 +171,13 @@ class ActiveAgentAsk
                     $this->markFinished('failed', $this->failureReason ?? 'Ask was cancelled.');
                 } elseif ($outcome['status'] === 'cancelled') {
                     $this->markFinished('failed', 'The local agent cancelled the reply.');
+                } elseif ($outcome['status'] === 'completed' && ! $this->hasAnswerText) {
+                    if (! $this->emptyAnswerRetrySent && $outcome['stop_reason'] === 'end_turn') {
+                        $this->emptyAnswerRetrySent = true;
+                        $this->lifecycle->sendFollowUpPrompt(self::EMPTY_ANSWER_FOLLOWUP_PROMPT);
+                    } else {
+                        $this->markFinished('failed', self::EMPTY_ANSWER_FAILURE_REASON);
+                    }
                 } else {
                     $this->markFinished($outcome['status'], $outcome['failure_reason']);
                 }
@@ -322,6 +337,10 @@ class ActiveAgentAsk
         $text = $this->eventMapper->extractMessageChunkText($params);
 
         if ($text !== null && $text !== '') {
+            if (trim($text) !== '') {
+                $this->hasAnswerText = true;
+            }
+
             $this->enqueueChunkText($text);
 
             return;
