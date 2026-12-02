@@ -533,6 +533,12 @@ class RunCommand extends Command
             return;
         }
 
+        if ($summary['status'] === 'cancelled') {
+            $this->warn("Ask #{$messageId} cancelled.");
+
+            return;
+        }
+
         $this->error("Ask #{$messageId} failed: ".($summary['failure_reason'] ?? 'unknown error'));
     }
 

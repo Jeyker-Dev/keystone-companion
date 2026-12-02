@@ -1035,3 +1035,133 @@ it('marks the ask failed when the single empty-answer follow-up prompt also prod
             && $request['failure_reason'] === 'The agent ended without an answer.';
     });
 });
+
+it('stops ask, sends session/cancel, answers pending permissions as cancelled, and sends no more chunks when decisions returns cancel_requested', function (): void {
+    ($this->installAgy)('ask_permission');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 313, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 96], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/313/claim' => Http::response([
+            'job' => ['id' => 313, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 96], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/96' => Http::response([
+            'ask' => [
+                'id' => 96,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Cancel while waiting approval',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/96/permissions' => Http::response([
+            'permission' => ['id' => 953, 'acp_request_id' => 'ask-perm-1', 'status' => 'pending'],
+        ], 201),
+        'https://keystone.test/api/companion/asks/96/permissions/decisions' => function () {
+            $permissionPosted = collect(Http::recorded())
+                ->contains(fn (array $pair): bool => $pair[0]->url() === 'https://keystone.test/api/companion/asks/96/permissions');
+
+            return Http::response([
+                'cancel_requested' => $permissionPosted,
+                'decisions' => [],
+            ], 200);
+        },
+        'https://keystone.test/api/companion/asks/96/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+            'cancel_requested' => false,
+        ], 201),
+        'https://keystone.test/api/companion/asks/96/finish' => Http::response([
+            'message' => ['id' => 96, 'status' => 'cancelled'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $received = collect(($this->readLog)())->where('event', 'received')->pluck('message');
+    $cancelNotification = $received->first(fn (array $m): bool => ($m['method'] ?? null) === 'session/cancel');
+    $permResponses = $received
+        ->filter(fn (array $m): bool => ! isset($m['method']) && ($m['id'] ?? null) === 'ask-perm-1')
+        ->values();
+
+    expect($cancelNotification)->not->toBeNull()
+        ->and($permResponses)->toHaveCount(1)
+        ->and($permResponses->first()['result']['outcome'])->toBe(['outcome' => 'cancelled']);
+
+    Http::assertNotSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/96/chunks');
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/96/finish' && $r['status'] === 'cancelled');
+});
+
+it('stops ask and sends no further chunk batches when chunks endpoint returns cancel_requested', function (string $scenario): void {
+    ($this->installAgy)($scenario);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 314, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 97], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/314/claim' => Http::response([
+            'job' => ['id' => 314, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 97], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/97' => Http::response([
+            'ask' => [
+                'id' => 97,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Cancel via chunks response',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/97/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/asks/97/chunks' => Http::response([
+            'appended' => 0,
+            'last_sequence' => 0,
+            'message_status' => 'cancelled',
+            'cancel_requested' => true,
+        ], 200),
+        'https://keystone.test/api/companion/asks/97/finish' => Http::response([
+            'message' => ['id' => 97, 'status' => 'cancelled'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $chunkRequests = collect(Http::recorded())
+        ->map(fn (array $pair): Request => $pair[0])
+        ->filter(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/97/chunks')
+        ->values();
+
+    expect($chunkRequests)->toHaveCount(1);
+
+    if ($scenario === 'ask_hang') {
+        $cancelNotification = collect(($this->readLog)())
+            ->where('event', 'received')
+            ->pluck('message')
+            ->first(fn (array $m): bool => ($m['method'] ?? null) === 'session/cancel');
+
+        expect($cancelNotification)->not->toBeNull();
+    }
+
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/97/finish' && $r['status'] === 'cancelled');
+})->with([
+    'hanging ask cancelled on first chunk' => ['ask_hang'],
+    'multi-batch chunks cancelled on first batch' => ['ask_oversized_chunks'],
+]);

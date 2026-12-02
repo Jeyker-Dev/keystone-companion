@@ -81,6 +81,8 @@ class ActiveAgentAsk
 
     private bool $cancelling = false;
 
+    private bool $serverCancelled = false;
+
     private bool $hasAnswerText = false;
 
     private bool $emptyAnswerRetrySent = false;
@@ -161,7 +163,10 @@ class ActiveAgentAsk
 
         if ($this->cancelling && $this->cancelRequestedAt !== null && $this->cancelRequestedAt->diffInSeconds($now) >= self::CANCEL_GRACE_SECONDS) {
             $this->acp->stop();
-            $this->markFinished('failed', $this->failureReason ?? 'Ask was cancelled.');
+            $this->markFinished(
+                $this->serverCancelled ? 'cancelled' : 'failed',
+                $this->serverCancelled ? null : ($this->failureReason ?? 'Ask was cancelled.'),
+            );
 
             return;
         }
@@ -191,7 +196,9 @@ class ActiveAgentAsk
             if ($outcome !== null) {
                 $this->usage = $outcome['usage'] ?? $this->usage;
 
-                if ($this->timedOut || $this->cancelling) {
+                if ($this->serverCancelled) {
+                    $this->markFinished('cancelled');
+                } elseif ($this->timedOut || $this->cancelling) {
                     $this->markFinished('failed', $this->failureReason ?? 'Ask was cancelled.');
                 } elseif ($outcome['status'] === 'cancelled') {
                     $this->markFinished('failed', 'The local agent cancelled the reply.');
@@ -209,7 +216,9 @@ class ActiveAgentAsk
         }
 
         if (! $this->isFinished() && ! $pump->running) {
-            if ($this->timedOut || $this->cancelling) {
+            if ($this->serverCancelled) {
+                $this->markFinished('cancelled');
+            } elseif ($this->timedOut || $this->cancelling) {
                 $this->markFinished('failed', $this->failureReason ?? 'Ask was cancelled.');
             } else {
                 $this->markFinished('failed', $this->lifecycle->unexpectedExitReason($pump));
@@ -219,7 +228,7 @@ class ActiveAgentAsk
 
     public function flushChunks(string $serverUrl, string $token): void
     {
-        if ($this->queuedChunks === []) {
+        if ($this->cancelling || $this->chunkStreamRejected || $this->queuedChunks === []) {
             return;
         }
 
@@ -227,7 +236,7 @@ class ActiveAgentAsk
             BatchFlusher::flush(
                 $this->queuedChunks,
                 self::MAX_CHUNK_BATCH_SIZE,
-                fn (array $batch) => $this->client->appendAskChunks($serverUrl, $token, $this->messageId, $batch),
+                fn (array $batch) => $this->sendChunkBatch($serverUrl, $token, $batch),
                 self::MAX_CHUNK_REQUEST_BYTES,
                 static fn (array $chunk): int => strlen($chunk['text']),
             );
@@ -258,6 +267,12 @@ class ActiveAgentAsk
             }
 
             throw $exception;
+        }
+
+        if ($decisions->cancelRequested) {
+            $this->beginServerCancellation($now);
+
+            return;
         }
 
         foreach ($decisions->decisions as $decision) {
@@ -311,7 +326,7 @@ class ActiveAgentAsk
                 $this->queuedChunks,
                 self::MAX_CHUNK_BATCH_SIZE,
                 self::MAX_FINAL_FLUSH_ATTEMPTS,
-                fn (array $batch) => $this->client->appendAskChunks($serverUrl, $token, $this->messageId, $batch),
+                fn (array $batch) => $this->sendChunkBatch($serverUrl, $token, $batch),
                 self::MAX_CHUNK_REQUEST_BYTES,
                 static fn (array $chunk): int => strlen($chunk['text']),
             );
@@ -325,6 +340,13 @@ class ActiveAgentAsk
             if ($exception->isTransient()) {
                 throw $exception;
             }
+
+            $this->chunkStreamRejected = true;
+            $this->acp->stop();
+        }
+
+        if (! $this->canStayWarm()) {
+            $this->acp->stop();
         }
 
         return [
@@ -362,6 +384,7 @@ class ActiveAgentAsk
     {
         return $this->finalStatus === 'completed'
             && ! $this->cancelling
+            && ! $this->serverCancelled
             && ! $this->timedOut
             && ! $this->chunkStreamRejected
             && $this->lifecycle->sessionId() !== null
@@ -406,6 +429,10 @@ class ActiveAgentAsk
      */
     private function handleSessionUpdate(array $params): void
     {
+        if ($this->cancelling) {
+            return;
+        }
+
         $text = $this->eventMapper->extractMessageChunkText($params);
 
         if ($text !== null && $text !== '') {
@@ -602,12 +629,53 @@ class ActiveAgentAsk
         }
     }
 
+    /**
+     * @param  list<array{sequence: int, text: string}>  $batch
+     */
+    private function sendChunkBatch(string $serverUrl, string $token, array $batch): void
+    {
+        $result = $this->client->appendAskChunks($serverUrl, $token, $this->messageId, $batch);
+
+        if ($result->cancelRequested) {
+            $this->beginServerCancellation($this->clock->now());
+        }
+    }
+
+    private function beginServerCancellation(CarbonImmutable $now): void
+    {
+        $this->serverCancelled = true;
+        $this->chunkStreamRejected = true;
+        $this->queuedChunks = [];
+
+        if ($this->isFinished()) {
+            $this->finalStatus = 'cancelled';
+            $this->failureReason = null;
+
+            return;
+        }
+
+        $this->cancelActiveSession($now);
+    }
+
     private function beginTermination(CarbonImmutable $now, string $reason, bool $timedOut = false): void
     {
-        $this->cancelling = true;
         $this->timedOut = $this->timedOut || $timedOut;
-        $this->cancelRequestedAt = $now;
         $this->failureReason = $reason;
+        $this->cancelActiveSession($now);
+    }
+
+    private function cancelActiveSession(CarbonImmutable $now): void
+    {
+        if (! $this->cancelling) {
+            $this->cancelling = true;
+            $this->cancelRequestedAt = $now;
+        }
+
+        try {
+            $this->lifecycle->sendCancel();
+        } catch (\Throwable) {
+            // Best-effort cancellation notification before process termination.
+        }
 
         foreach ($this->pendingPermissions as $pending) {
             $this->acp->sendResponse($pending['rpcId'], [
@@ -617,14 +685,6 @@ class ActiveAgentAsk
 
         $this->pendingPermissions = [];
         $this->unreportedPermissions = [];
-
-        try {
-            $this->lifecycle->sendCancel();
-            // Flush InputStream so the child receives session/cancel before termination.
-            $this->acp->pump();
-        } catch (\Throwable) {
-            // Best-effort cancellation notification before process termination.
-        }
     }
 
     private function markFinished(string $status, ?string $failureReason = null): void

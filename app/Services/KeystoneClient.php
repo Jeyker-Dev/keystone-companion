@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Data\AgentRunDetailData;
+use App\Data\AppendAskChunksResultData;
 use App\Data\CompanionAskDetailData;
 use App\Data\CompanionJobData;
 use App\Data\DetectedAgentData;
@@ -435,7 +436,7 @@ class KeystoneClient
     /**
      * @param  list<array{sequence: int, text: string}>  $chunks
      */
-    public function appendAskChunks(string $serverUrl, string $token, int $messageId, array $chunks): void
+    public function appendAskChunks(string $serverUrl, string $token, int $messageId, array $chunks): AppendAskChunksResultData
     {
         $response = $this->send(
             fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/asks/{$messageId}/chunks", [
@@ -449,6 +450,19 @@ class KeystoneClient
         if (! $response->successful()) {
             throw ServerRequestException::fromStatus($response->status(), "appending chunks for ask #{$messageId}");
         }
+
+        $body = $response->json();
+
+        if (! is_array($body)) {
+            throw ServerRequestException::invalidPayload("appending chunks for ask #{$messageId}");
+        }
+
+        return new AppendAskChunksResultData(
+            appended: (int) ($body['appended'] ?? 0),
+            lastSequence: (int) ($body['last_sequence'] ?? 0),
+            messageStatus: (string) ($body['message_status'] ?? 'pending'),
+            cancelRequested: (bool) ($body['cancel_requested'] ?? false),
+        );
     }
 
     /**
