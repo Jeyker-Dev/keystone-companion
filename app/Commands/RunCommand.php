@@ -11,13 +11,16 @@ use App\Exceptions\JobConflictException;
 use App\Exceptions\JobNotFoundException;
 use App\Exceptions\ServerRequestException;
 use App\Exceptions\UnauthorizedDeviceException;
+use App\Services\ActiveAgentAsk;
 use App\Services\ActiveAgentRun;
 use App\Services\AgentDetector;
 use App\Services\AgentRunStarter;
+use App\Services\AskAgentStarter;
 use App\Services\CompanionVersion;
 use App\Services\ConfigStore;
 use App\Services\JobRunner;
 use App\Services\KeystoneClient;
+use Carbon\CarbonImmutable;
 use LaravelZero\Framework\Commands\Command;
 
 class RunCommand extends Command
@@ -43,6 +46,7 @@ class RunCommand extends Command
         AgentDetector $agentDetector,
         JobRunner $jobRunner,
         AgentRunStarter $agentRunStarter,
+        AskAgentStarter $askAgentStarter,
         Sleeper $sleeper,
         Clock $clock,
     ): int {
@@ -68,8 +72,10 @@ class RunCommand extends Command
         $heartbeatCycles = 0;
 
         $activeRun = null;
+        $activeAsk = null;
         $nextHeartbeatAt = $clock->now();
-        $nextActivePollAt = $clock->now();
+        $nextRunPollAt = $clock->now();
+        $nextAskPollAt = $clock->now();
 
         $this->info("Keystone Companion v{$version} connected to {$config->server}. Press Ctrl+C to stop.");
 
@@ -79,38 +85,47 @@ class RunCommand extends Command
             if ($this->shouldStop) {
                 if ($activeRun instanceof ActiveAgentRun) {
                     $activeRun->cancelGracefully();
-                } else {
+                }
+
+                if ($activeAsk instanceof ActiveAgentAsk) {
+                    $activeAsk->cancelGracefully();
+                }
+
+                if ($activeRun === null && $activeAsk === null) {
                     break;
                 }
             }
 
             if ($activeRun instanceof ActiveAgentRun) {
                 try {
-                    $activeRun->pump($config->server, $config->token);
-
-                    if ($now->gte($nextActivePollAt)) {
-                        $activeRun->flushEvents($config->server, $config->token);
-                        $activeRun->pollDecisionsAndTimeouts($config->server, $config->token);
-                        $nextActivePollAt = $clock->now()->addSeconds(self::ACTIVE_POLL_INTERVAL_SECONDS);
-                    }
-
-                    if ($activeRun->isFinished()) {
-                        $summary = $activeRun->finishAndReport($config->server, $config->token);
-                        $this->reportRunOutcome($activeRun->runId, $summary);
-                        $activeRun = null;
-
-                        if ($this->shouldStop) {
-                            break;
-                        }
-                    }
+                    $activeRun = $this->tickActiveRun($activeRun, $config, $now, $nextRunPollAt, $clock);
                 } catch (UnauthorizedDeviceException $exception) {
                     $activeRun->cancelGracefully();
+                    $activeAsk?->cancelGracefully();
                     $this->error($exception->getMessage());
 
                     return self::FAILURE;
                 } catch (ServerRequestException $exception) {
                     $this->warn("Active run sync issue ({$exception->getMessage()}).");
                 }
+            }
+
+            if ($activeAsk instanceof ActiveAgentAsk) {
+                try {
+                    $activeAsk = $this->tickActiveAsk($activeAsk, $config, $now, $nextAskPollAt, $clock);
+                } catch (UnauthorizedDeviceException $exception) {
+                    $activeRun?->cancelGracefully();
+                    $activeAsk->cancelGracefully();
+                    $this->error($exception->getMessage());
+
+                    return self::FAILURE;
+                } catch (ServerRequestException $exception) {
+                    $this->warn("Active ask sync issue ({$exception->getMessage()}).");
+                }
+            }
+
+            if ($this->shouldStop && $activeRun === null && $activeAsk === null) {
+                break;
             }
 
             $now = $clock->now();
@@ -147,7 +162,20 @@ class RunCommand extends Command
 
                             $activeRun = $this->startAgentRunJob($client, $agentRunStarter, $config, $pendingJob);
                             if ($activeRun !== null) {
-                                $nextActivePollAt = $clock->now();
+                                $nextRunPollAt = $clock->now();
+                            }
+
+                            continue;
+                        }
+
+                        if ($pendingJob->type === JobType::AskAgent->value) {
+                            if ($activeAsk !== null) {
+                                continue;
+                            }
+
+                            $activeAsk = $this->startAskAgentJob($client, $askAgentStarter, $config, $pendingJob);
+                            if ($activeAsk !== null) {
+                                $nextAskPollAt = $clock->now();
                             }
 
                             continue;
@@ -156,6 +184,8 @@ class RunCommand extends Command
                         $this->handleSyncJob($client, $jobRunner, $config->server, $config->token, $pendingJob, $version);
                     }
                 } catch (UnauthorizedDeviceException $exception) {
+                    $activeRun?->cancelGracefully();
+                    $activeAsk?->cancelGracefully();
                     $this->error($exception->getMessage());
 
                     return self::FAILURE;
@@ -167,11 +197,11 @@ class RunCommand extends Command
                 }
             }
 
-            if ($activeRun === null && ($this->shouldStop || ($maxCycles !== null && $heartbeatCycles >= $maxCycles))) {
+            if ($activeRun === null && $activeAsk === null && ($this->shouldStop || ($maxCycles !== null && $heartbeatCycles >= $maxCycles))) {
                 break;
             }
 
-            if ($activeRun !== null) {
+            if ($activeRun !== null || $activeAsk !== null) {
                 $sleeper->sleepMilliseconds(self::ACTIVE_PUMP_INTERVAL_MILLISECONDS, fn (): bool => $this->shouldStop);
             } else {
                 $sleeper->sleep($sleepSeconds, fn (): bool => $this->shouldStop);
@@ -183,19 +213,64 @@ class RunCommand extends Command
         return self::SUCCESS;
     }
 
+    private function tickActiveRun(
+        ActiveAgentRun $activeRun,
+        CompanionConfigData $config,
+        CarbonImmutable $now,
+        CarbonImmutable &$nextRunPollAt,
+        Clock $clock,
+    ): ?ActiveAgentRun {
+        $activeRun->pump($config->server, $config->token);
+
+        if ($now->gte($nextRunPollAt)) {
+            $activeRun->flushEvents($config->server, $config->token);
+            $activeRun->pollDecisionsAndTimeouts($config->server, $config->token);
+            $nextRunPollAt = $clock->now()->addSeconds(self::ACTIVE_POLL_INTERVAL_SECONDS);
+        }
+
+        if ($activeRun->isFinished()) {
+            $summary = $activeRun->finishAndReport($config->server, $config->token);
+            $this->reportRunOutcome($activeRun->runId, $summary);
+
+            return null;
+        }
+
+        return $activeRun;
+    }
+
+    private function tickActiveAsk(
+        ActiveAgentAsk $activeAsk,
+        CompanionConfigData $config,
+        CarbonImmutable $now,
+        CarbonImmutable &$nextAskPollAt,
+        Clock $clock,
+    ): ?ActiveAgentAsk {
+        $activeAsk->pump();
+
+        if ($now->gte($nextAskPollAt)) {
+            $activeAsk->flushChunks($config->server, $config->token);
+            $nextAskPollAt = $clock->now()->addSeconds(self::ACTIVE_POLL_INTERVAL_SECONDS);
+        }
+
+        if ($activeAsk->isFinished()) {
+            $summary = $activeAsk->finishAndReport($config->server, $config->token);
+            $this->reportAskOutcome($activeAsk->messageId, $summary);
+
+            return null;
+        }
+
+        return $activeAsk;
+    }
+
     private function startAgentRunJob(
         KeystoneClient $client,
         AgentRunStarter $starter,
         CompanionConfigData $config,
         CompanionJobData $pendingJob,
     ): ?ActiveAgentRun {
-        try {
-            $claimedJob = $client->claimJob($config->server, $config->token, $pendingJob->id);
-        } catch (JobConflictException|JobNotFoundException) {
-            return null;
-        } catch (ServerRequestException $exception) {
-            $this->warn("Failed to claim job #{$pendingJob->id}: {$exception->getMessage()}");
+        $claimedJob = $this->claimJobSafely($client, $config->server, $config->token, $pendingJob);
 
+        if ($claimedJob === null) {
             return null;
         }
 
@@ -212,6 +287,31 @@ class RunCommand extends Command
         return $activeRun;
     }
 
+    private function startAskAgentJob(
+        KeystoneClient $client,
+        AskAgentStarter $starter,
+        CompanionConfigData $config,
+        CompanionJobData $pendingJob,
+    ): ?ActiveAgentAsk {
+        $claimedJob = $this->claimJobSafely($client, $config->server, $config->token, $pendingJob);
+
+        if ($claimedJob === null) {
+            return null;
+        }
+
+        $activeAsk = $starter->start($config, $claimedJob);
+
+        if ($activeAsk === null) {
+            $this->warn("Ask job #{$claimedJob->id} failed before launch.");
+
+            return null;
+        }
+
+        $this->line("Started ask #{$activeAsk->messageId} in {$activeAsk->repoPath}.");
+
+        return $activeAsk;
+    }
+
     private function handleSyncJob(
         KeystoneClient $client,
         JobRunner $jobRunner,
@@ -220,13 +320,9 @@ class RunCommand extends Command
         CompanionJobData $pendingJob,
         string $version,
     ): void {
-        try {
-            $claimedJob = $client->claimJob($serverUrl, $token, $pendingJob->id);
-        } catch (JobConflictException|JobNotFoundException) {
-            return;
-        } catch (ServerRequestException $exception) {
-            $this->warn("Failed to claim job #{$pendingJob->id}: {$exception->getMessage()}");
+        $claimedJob = $this->claimJobSafely($client, $serverUrl, $token, $pendingJob);
 
+        if ($claimedJob === null) {
             return;
         }
 
@@ -240,6 +336,23 @@ class RunCommand extends Command
             }
         } catch (ServerRequestException $exception) {
             $this->warn("Failed to report result for job #{$claimedJob->id}: {$exception->getMessage()}");
+        }
+    }
+
+    private function claimJobSafely(
+        KeystoneClient $client,
+        string $serverUrl,
+        string $token,
+        CompanionJobData $pendingJob,
+    ): ?CompanionJobData {
+        try {
+            return $client->claimJob($serverUrl, $token, $pendingJob->id);
+        } catch (JobConflictException|JobNotFoundException) {
+            return null;
+        } catch (ServerRequestException $exception) {
+            $this->warn("Failed to claim job #{$pendingJob->id}: {$exception->getMessage()}");
+
+            return null;
         }
     }
 
@@ -258,6 +371,22 @@ class RunCommand extends Command
 
         $this->line("  Branch:   {$summary['branch']}");
         $this->line("  Worktree: {$summary['worktree']}");
+    }
+
+    /**
+     * @param  array{status: string, failure_reason: ?string, files_read: list<string>}  $summary
+     */
+    private function reportAskOutcome(int $messageId, array $summary): void
+    {
+        if ($summary['status'] === 'completed') {
+            $fileCount = count($summary['files_read']);
+            $label = $fileCount === 1 ? 'file' : 'files';
+            $this->info("Ask #{$messageId} completed (read {$fileCount} {$label}).");
+
+            return;
+        }
+
+        $this->error("Ask #{$messageId} failed: ".($summary['failure_reason'] ?? 'unknown error'));
     }
 
     private function backoffSeconds(int $consecutiveErrors): int

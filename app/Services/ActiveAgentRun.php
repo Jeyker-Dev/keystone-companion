@@ -5,6 +5,8 @@ namespace App\Services;
 use App\Contracts\Clock;
 use App\Exceptions\ServerRequestException;
 use App\Services\Acp\AcpClient;
+use App\Services\Acp\AcpPermissionOptions;
+use App\Services\Acp\AcpSessionLifecycle;
 use App\Services\Acp\AgentEventMapper;
 use Carbon\CarbonImmutable;
 use Throwable;
@@ -19,23 +21,9 @@ class ActiveAgentRun
 
     public const int MAX_FINAL_FLUSH_ATTEMPTS = 3;
 
-    private const string PHASE_INITIALIZING = 'initializing';
-
-    private const string PHASE_CREATING_SESSION = 'creating_session';
-
-    private const string PHASE_SETTING_MODE = 'setting_mode';
-
-    private const string PHASE_PROMPTING = 'prompting';
-
-    private const string PHASE_FINISHED = 'finished';
-
     private const string REQUIRED_MODE_ID = 'accept-edits';
 
-    private string $phase = self::PHASE_INITIALIZING;
-
-    private int $pendingRequestId;
-
-    private ?string $sessionId = null;
+    private readonly AcpSessionLifecycle $lifecycle;
 
     private int $nextSequence = 1;
 
@@ -64,15 +52,13 @@ class ActiveAgentRun
 
     private ?string $failureReason = null;
 
-    private bool $decisionsAllowed = false;
-
     public function __construct(
         public readonly int $runId,
         public readonly int $jobId,
         public readonly string $branchName,
         public readonly string $worktreeDir,
         public readonly string $baseCommit,
-        private readonly string $prompt,
+        string $prompt,
         private readonly AcpClient $acp,
         private readonly AgentEventMapper $eventMapper,
         private readonly KeystoneClient $client,
@@ -80,12 +66,18 @@ class ActiveAgentRun
         private readonly Clock $clock,
         int $initialRequestId,
     ) {
-        $this->pendingRequestId = $initialRequestId;
+        $this->lifecycle = new AcpSessionLifecycle(
+            acp: $acp,
+            workingDirectory: $worktreeDir,
+            requiredModeId: self::REQUIRED_MODE_ID,
+            prompt: $prompt,
+            initialRequestId: $initialRequestId,
+        );
     }
 
     public function isFinished(): bool
     {
-        return $this->phase === self::PHASE_FINISHED;
+        return $this->lifecycle->isFinished();
     }
 
     public function pump(string $serverUrl, string $token): void
@@ -126,45 +118,35 @@ class ActiveAgentRun
         }
 
         foreach ($pump->responses as $response) {
-            $this->handleRpcResponse($response);
+            $outcome = $this->lifecycle->handleRpcResponse($response, $this->cancelling);
+
+            if ($outcome !== null) {
+                $this->usage = $outcome['usage'];
+                $this->markFinished($outcome['status'], $outcome['stop_reason'], $outcome['failure_reason']);
+            }
         }
 
         if (! $this->isFinished() && ! $pump->running) {
             if ($this->cancelling) {
                 $this->markFinished('cancelled', $this->stopReason ?? 'cancelled');
             } else {
-                $code = $pump->exitCode ?? -1;
-                $stderr = trim($pump->stderrOutput);
-                $reason = $stderr !== ''
-                    ? "Agent process exited unexpectedly (code {$code}): {$stderr}"
-                    : "Agent process exited unexpectedly (code {$code}).";
-                $this->markFinished('failed', null, $reason);
+                $this->markFinished('failed', null, $this->lifecycle->unexpectedExitReason($pump));
             }
         }
     }
 
     public function flushEvents(string $serverUrl, string $token): void
     {
-        while ($this->queuedEvents !== []) {
-            $batch = array_slice($this->queuedEvents, 0, self::MAX_EVENT_BATCH_SIZE);
-
-            try {
-                $this->client->appendRunEvents($serverUrl, $token, $this->runId, $batch);
-            } catch (ServerRequestException $exception) {
-                if ($exception->isTransient()) {
-                    return;
-                }
-
-                throw $exception;
-            }
-
-            array_splice($this->queuedEvents, 0, count($batch));
-        }
+        BatchFlusher::flush(
+            $this->queuedEvents,
+            self::MAX_EVENT_BATCH_SIZE,
+            fn (array $batch) => $this->client->appendRunEvents($serverUrl, $token, $this->runId, $batch),
+        );
     }
 
     public function pollDecisionsAndTimeouts(string $serverUrl, string $token): void
     {
-        if ($this->isFinished() || ! $this->decisionsAllowed) {
+        if ($this->isFinished() || ! $this->lifecycle->isPrompting()) {
             return;
         }
 
@@ -207,7 +189,7 @@ class ActiveAgentRun
             }
 
             if ($decision->status === 'expired') {
-                $this->acp->sendResponse($pending['rpcId'], $this->rejectOutcome($pending['options']));
+                $this->acp->sendResponse($pending['rpcId'], AcpPermissionOptions::rejectOutcome($pending['options']));
                 unset($this->pendingPermissions[$decision->acpRequestId]);
             }
         }
@@ -229,18 +211,12 @@ class ActiveAgentRun
     {
         $this->acp->stop();
 
-        $remainingAttempts = self::MAX_FINAL_FLUSH_ATTEMPTS;
-
-        while ($this->queuedEvents !== [] && $remainingAttempts > 0) {
-            $remainingAttempts--;
-
-            try {
-                $this->flushEvents($serverUrl, $token);
-            } catch (ServerRequestException) {
-                // Continue to report terminal run status even if final event flush failed.
-                break;
-            }
-        }
+        BatchFlusher::flushFinal(
+            $this->queuedEvents,
+            self::MAX_EVENT_BATCH_SIZE,
+            self::MAX_FINAL_FLUSH_ATTEMPTS,
+            fn (array $batch) => $this->client->appendRunEvents($serverUrl, $token, $this->runId, $batch),
+        );
 
         $diffStat = null;
         $diff = null;
@@ -297,96 +273,6 @@ class ActiveAgentRun
     }
 
     /**
-     * @param  array<string, mixed>  $response
-     */
-    private function handleRpcResponse(array $response): void
-    {
-        $id = $response['id'] ?? null;
-
-        if ($id !== $this->pendingRequestId) {
-            return;
-        }
-
-        $error = $response['error'] ?? null;
-
-        if (is_array($error)) {
-            $message = is_string($error['message'] ?? null) ? $error['message'] : 'unknown ACP error';
-
-            if ($this->phase === self::PHASE_SETTING_MODE) {
-                $this->acp->stop();
-                $this->markFinished(
-                    'failed',
-                    null,
-                    'Failed to set ACP session mode ['.self::REQUIRED_MODE_ID."]: {$message}",
-                );
-
-                return;
-            }
-
-            $this->acp->stop();
-            $this->markFinished('failed', null, "ACP request failed during {$this->phase}: {$message}");
-
-            return;
-        }
-
-        $result = is_array($response['result'] ?? null) ? $response['result'] : [];
-
-        if ($this->phase === self::PHASE_INITIALIZING) {
-            $this->phase = self::PHASE_CREATING_SESSION;
-            $this->pendingRequestId = $this->acp->sendRequest('session/new', [
-                'cwd' => $this->worktreeDir,
-                'mcpServers' => [],
-            ]);
-
-            return;
-        }
-
-        if ($this->phase === self::PHASE_CREATING_SESSION) {
-            $sessionId = $result['sessionId'] ?? null;
-
-            if (! is_string($sessionId) || $sessionId === '') {
-                $this->acp->stop();
-                $this->markFinished('failed', null, 'ACP session/new did not return a sessionId.');
-
-                return;
-            }
-
-            $this->sessionId = $sessionId;
-            $this->phase = self::PHASE_SETTING_MODE;
-            $this->pendingRequestId = $this->acp->sendRequest('session/set_mode', [
-                'sessionId' => $this->sessionId,
-                'modeId' => self::REQUIRED_MODE_ID,
-            ]);
-
-            return;
-        }
-
-        if ($this->phase === self::PHASE_SETTING_MODE) {
-            $this->phase = self::PHASE_PROMPTING;
-            $this->decisionsAllowed = true;
-            $this->pendingRequestId = $this->acp->sendRequest('session/prompt', [
-                'sessionId' => $this->sessionId,
-                'prompt' => [
-                    ['type' => 'text', 'text' => $this->prompt],
-                ],
-            ]);
-
-            return;
-        }
-
-        if ($this->phase === self::PHASE_PROMPTING) {
-            $stopReason = is_string($result['stopReason'] ?? null) ? $result['stopReason'] : 'end_turn';
-            $usage = is_array($result['usage'] ?? null) ? $result['usage'] : null;
-
-            $this->usage = $usage;
-            $this->acp->stop();
-
-            $finalStatus = $this->cancelling || $stopReason === 'cancelled' ? 'cancelled' : 'completed';
-            $this->markFinished($finalStatus, $stopReason);
-        }
-    }
-
-    /**
      * @param  array<string, mixed>  $request
      */
     private function handlePermissionRequest(string $serverUrl, string $token, array $request, CarbonImmutable $now): void
@@ -408,28 +294,9 @@ class ActiveAgentRun
             ? trim($toolCall['kind'])
             : 'execute';
 
-        $options = [];
-        foreach (is_array($params['options'] ?? null) ? $params['options'] : [] as $option) {
-            if (! is_array($option) || ! isset($option['optionId'], $option['name'], $option['kind'])) {
-                continue;
-            }
+        $options = AcpPermissionOptions::parse($params);
 
-            $options[] = [
-                'optionId' => (string) $option['optionId'],
-                'name' => (string) $option['name'],
-                'kind' => (string) $option['kind'],
-            ];
-        }
-
-        if ($this->cancelling) {
-            $this->acp->sendResponse($rawId, [
-                'outcome' => ['outcome' => 'cancelled'],
-            ]);
-
-            return;
-        }
-
-        if ($options === []) {
+        if ($this->cancelling || $options === []) {
             $this->acp->sendResponse($rawId, [
                 'outcome' => ['outcome' => 'cancelled'],
             ]);
@@ -453,7 +320,7 @@ class ActiveAgentRun
                 continue;
             }
 
-            $this->acp->sendResponse($pending['rpcId'], $this->rejectOutcome($pending['options']));
+            $this->acp->sendResponse($pending['rpcId'], AcpPermissionOptions::rejectOutcome($pending['options']));
             unset($this->pendingPermissions[$acpRequestId]);
         }
     }
@@ -462,12 +329,7 @@ class ActiveAgentRun
     {
         $this->cancelling = true;
         $this->cancelRequestedAt = $now;
-
-        if ($this->sessionId !== null) {
-            $this->acp->sendNotification('session/cancel', [
-                'sessionId' => $this->sessionId,
-            ]);
-        }
+        $this->lifecycle->sendCancel();
 
         foreach ($this->pendingPermissions as $pending) {
             $this->acp->sendResponse($pending['rpcId'], [
@@ -478,42 +340,9 @@ class ActiveAgentRun
         $this->pendingPermissions = [];
     }
 
-    /**
-     * @param  list<array{optionId: string, name: string, kind: string}>  $options
-     * @return array<string, mixed>
-     */
-    private function rejectOutcome(array $options): array
-    {
-        foreach ($options as $option) {
-            if ($option['kind'] === 'reject_once') {
-                return [
-                    'outcome' => [
-                        'outcome' => 'selected',
-                        'optionId' => $option['optionId'],
-                    ],
-                ];
-            }
-        }
-
-        foreach ($options as $option) {
-            if (str_starts_with($option['kind'], 'reject')) {
-                return [
-                    'outcome' => [
-                        'outcome' => 'selected',
-                        'optionId' => $option['optionId'],
-                    ],
-                ];
-            }
-        }
-
-        return [
-            'outcome' => ['outcome' => 'cancelled'],
-        ];
-    }
-
     private function markFinished(string $status, ?string $stopReason, ?string $failureReason = null): void
     {
-        $this->phase = self::PHASE_FINISHED;
+        $this->lifecycle->markFinished();
         $this->finalStatus = $status;
         $this->stopReason = $stopReason;
         $this->failureReason = $failureReason;

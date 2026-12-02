@@ -48,7 +48,7 @@ while (($line = fgets(STDIN)) !== false) {
 
     // Response to an agent->client request (e.g. session/request_permission).
     if (! isset($decoded['method']) && array_key_exists('id', $decoded)) {
-        if ($pendingPermissionPromptId !== null && $decoded['id'] === 'perm-req-1') {
+        if ($pendingPermissionPromptId !== null && ($decoded['id'] === 'perm-req-1' || $decoded['id'] === 'ask-perm-1')) {
             $outcome = $decoded['result']['outcome']['outcome'] ?? 'unknown';
             $optionId = $decoded['result']['outcome']['optionId'] ?? null;
 
@@ -123,11 +123,13 @@ while (($line = fgets(STDIN)) !== false) {
     }
 
     if ($method === 'session/set_mode') {
+        $requestedModeId = is_string($params['modeId'] ?? null) ? $params['modeId'] : 'unknown';
+
         if ($scenario === 'set_mode_error') {
             $send([
                 'jsonrpc' => '2.0',
                 'id' => $id,
-                'error' => ['code' => -32602, 'message' => 'Mode accept-edits is unavailable'],
+                'error' => ['code' => -32602, 'message' => "Mode {$requestedModeId} is unavailable"],
             ]);
             exit(0);
         }
@@ -142,6 +144,243 @@ while (($line = fgets(STDIN)) !== false) {
     }
 
     if ($method === 'session/prompt') {
+        if ($scenario === 'ask_success') {
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_thought_chunk',
+                        'content' => ['type' => 'text', 'text' => 'Secret internal thought that must not stream'],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'tool_call',
+                        'toolCallId' => 'read-1',
+                        'kind' => 'read',
+                        'title' => 'File README.md',
+                        'status' => 'in_progress',
+                        'locations' => [['path' => getcwd().DIRECTORY_SEPARATOR.'README.md']],
+                        'rawInput' => ['Path' => getcwd().DIRECTORY_SEPARATOR.'README.md'],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_message_chunk',
+                        'content' => ['type' => 'text', 'text' => 'The README says '],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_message_chunk',
+                        'content' => ['type' => 'text', 'text' => 'Demo.'],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'result' => [
+                    'stopReason' => 'end_turn',
+                    'usage' => ['input_tokens' => 300, 'output_tokens' => 45],
+                ],
+            ]);
+
+            continue;
+        }
+
+        if ($scenario === 'ask_permission') {
+            $pendingPermissionPromptId = $id;
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => 'ask-perm-1',
+                'method' => 'session/request_permission',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'toolCall' => [
+                        'title' => 'Run shell command',
+                        'kind' => 'execute',
+                    ],
+                    'options' => [
+                        ['optionId' => 'allow-cmd', 'name' => 'Allow once', 'kind' => 'allow_once'],
+                        ['optionId' => 'reject-plan', 'name' => 'Reject', 'kind' => 'reject_always'],
+                    ],
+                ],
+            ]);
+
+            continue;
+        }
+
+        if ($scenario === 'ask_many_chunks') {
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_thought_chunk',
+                        'content' => ['type' => 'text', 'text' => 'Ignored thought'],
+                    ],
+                ],
+            ]);
+
+            for ($i = 1; $i <= 125; $i++) {
+                $send([
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'update' => [
+                            'sessionUpdate' => 'agent_message_chunk',
+                            'content' => ['type' => 'text', 'text' => "c{$i}|"],
+                        ],
+                    ],
+                ]);
+            }
+
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'result' => [
+                    'stopReason' => 'end_turn',
+                    'usage' => ['input_tokens' => 50, 'output_tokens' => 125],
+                ],
+            ]);
+
+            continue;
+        }
+
+        if ($scenario === 'ask_oversized_chunks') {
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_message_chunk',
+                        'content' => ['type' => 'text', 'text' => str_repeat('A', 40000)],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_message_chunk',
+                        'content' => ['type' => 'text', 'text' => str_repeat('B', 20000)],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_message_chunk',
+                        'content' => ['type' => 'text', 'text' => str_repeat('C', 20000)],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'result' => [
+                    'stopReason' => 'end_turn',
+                    'usage' => ['input_tokens' => 80, 'output_tokens' => 80000],
+                ],
+            ]);
+
+            continue;
+        }
+
+        if ($scenario === 'ask_files_read') {
+            $rawPaths = getenv('FAKE_ACP_READ_PATHS');
+            $paths = is_string($rawPaths) && $rawPaths !== ''
+                ? json_decode($rawPaths, true)
+                : [];
+
+            foreach (is_array($paths) ? $paths : [] as $idx => $entry) {
+                $kind = is_array($entry) ? ($entry['kind'] ?? 'read') : 'read';
+                $path = is_array($entry) ? ($entry['path'] ?? '') : (string) $entry;
+                $updateType = is_array($entry) ? ($entry['update'] ?? 'tool_call') : 'tool_call';
+
+                $send([
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'update' => [
+                            'sessionUpdate' => $updateType,
+                            'toolCallId' => 'tc-read-'.$idx,
+                            'kind' => $kind,
+                            'status' => 'completed',
+                            'locations' => [['path' => $path]],
+                            'rawInput' => ['Path' => $path],
+                        ],
+                    ],
+                ]);
+            }
+
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_message_chunk',
+                        'content' => ['type' => 'text', 'text' => 'Inspected files.'],
+                    ],
+                ],
+            ]);
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'result' => [
+                    'stopReason' => 'end_turn',
+                    'usage' => ['input_tokens' => 40, 'output_tokens' => 10],
+                ],
+            ]);
+
+            continue;
+        }
+
+        if ($scenario === 'ask_hang' || $scenario === 'ask_hang_ignore_cancel') {
+            $pendingPermissionPromptId = $id;
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_message_chunk',
+                        'content' => ['type' => 'text', 'text' => 'Thinking...'],
+                    ],
+                ],
+            ]);
+
+            continue;
+        }
+
         if ($scenario === 'crash_during_prompt') {
             $send([
                 'jsonrpc' => '2.0',
@@ -333,7 +572,7 @@ while (($line = fgets(STDIN)) !== false) {
     }
 
     if ($method === 'session/cancel') {
-        if ($scenario === 'slow_cancel' && $pendingPermissionPromptId !== null) {
+        if (($scenario === 'slow_cancel' || $scenario === 'ask_hang') && $pendingPermissionPromptId !== null) {
             $send([
                 'jsonrpc' => '2.0',
                 'id' => $pendingPermissionPromptId,
@@ -346,8 +585,8 @@ while (($line = fgets(STDIN)) !== false) {
             exit(0);
         }
 
-        if ($scenario === 'hang_on_cancel') {
-            // Intentionally ignore session/cancel to exercise the 10s grace timeout.
+        if ($scenario === 'hang_on_cancel' || $scenario === 'ask_hang_ignore_cancel') {
+            // Intentionally ignore session/cancel to exercise the grace timeout.
             continue;
         }
     }

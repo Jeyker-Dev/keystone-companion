@@ -1,0 +1,747 @@
+<?php
+
+use App\Contracts\Clock;
+use App\Contracts\Sleeper;
+use App\Data\CompanionConfigData;
+use App\Services\AgentDetector;
+use App\Services\ConfigStore;
+use Carbon\CarbonImmutable;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Http;
+use Symfony\Component\Process\Process;
+
+beforeEach(function (): void {
+    $this->configDir = createTempTestDir('keystone-companion-ask-cfg');
+    $this->dataDir = createTempTestDir('keystone-companion-ask-data');
+    $this->fakeBinDir = createTempTestDir('keystone-companion-ask-bin');
+    $this->repoDir = createTempTestDir('keystone-companion-ask-repo');
+    $this->logFile = $this->dataDir.'/acp-log.jsonl';
+
+    (new Process(['git', 'init', '-b', 'main', $this->repoDir]))->mustRun();
+    (new Process(['git', '-C', $this->repoDir, 'config', 'user.email', 'test@example.com']))->mustRun();
+    (new Process(['git', '-C', $this->repoDir, 'config', 'user.name', 'Test User']))->mustRun();
+    file_put_contents($this->repoDir.'/README.md', "# Demo\n");
+    mkdir($this->repoDir.'/docs', 0755, true);
+    file_put_contents($this->repoDir.'/docs/guide.md', "# Guide\n");
+    (new Process(['git', '-C', $this->repoDir, 'add', '.']))->mustRun();
+    (new Process(['git', '-C', $this->repoDir, 'commit', '-m', 'Initial commit']))->mustRun();
+
+    $store = new ConfigStore($this->configDir, $this->dataDir);
+    $store->save(new CompanionConfigData(
+        server: 'https://keystone.test',
+        token: 'kc_ask_device_token_12345',
+        links: [7 => realpath($this->repoDir)],
+    ));
+
+    $this->app->instance(ConfigStore::class, $store);
+    $this->app->instance(AgentDetector::class, new AgentDetector($this->fakeBinDir));
+
+    $this->clock = new class implements Clock
+    {
+        public CarbonImmutable $current;
+
+        public function __construct()
+        {
+            $this->current = CarbonImmutable::parse('2026-12-01 20:00:00');
+        }
+
+        public function now(): CarbonImmutable
+        {
+            return $this->current;
+        }
+
+        public function advanceMilliseconds(int $ms): void
+        {
+            $this->current = $this->current->addMilliseconds($ms);
+        }
+
+        public function advanceSeconds(int $seconds): void
+        {
+            $this->current = $this->current->addSeconds($seconds);
+        }
+    };
+    $this->app->instance(Clock::class, $this->clock);
+
+    $this->stepAdvanceSeconds = 2;
+    $testCase = $this;
+
+    $this->app->instance(Sleeper::class, new class($testCase) implements Sleeper
+    {
+        public function __construct(private readonly object $testCase) {}
+
+        public function sleep(int $seconds, ?callable $shouldStop = null): void
+        {
+            $this->testCase->clock->advanceSeconds($seconds);
+        }
+
+        public function sleepMilliseconds(int $milliseconds, ?callable $shouldStop = null): void
+        {
+            usleep(15_000);
+            $advance = is_callable($this->testCase->advanceStepCallback ?? null)
+                ? ($this->testCase->advanceStepCallback)()
+                : $this->testCase->stepAdvanceSeconds;
+            $this->testCase->clock->advanceSeconds($advance);
+        }
+    });
+
+    $this->installAgy = function (string $scenario, array $extraEnv = [], string $binaryName = 'agy'): void {
+        $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
+        $envPrefix = '';
+
+        foreach ($extraEnv as $key => $value) {
+            $envPrefix .= $key.'='.escapeshellarg((string) $value).' ';
+        }
+
+        $script = "#!/bin/sh\n"
+            ."if [ \"\$1\" = \"--version\" ]; then\n"
+            ."  echo 'antigravity-cli 1.5.20'\n"
+            ."  exit 0\n"
+            ."fi\n"
+            .'FAKE_ACP_SCENARIO='.escapeshellarg($scenario).' '
+            .'FAKE_ACP_LOG='.escapeshellarg($this->logFile).' '
+            .$envPrefix
+            .'exec '.escapeshellarg(PHP_BINARY).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
+
+        $path = $this->fakeBinDir.'/'.$binaryName;
+        file_put_contents($path, $script);
+        chmod($path, 0755);
+    };
+
+    $this->readLog = function (): array {
+        if (! is_file($this->logFile)) {
+            return [];
+        }
+
+        $lines = file($this->logFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+
+        return array_map(static fn (string $line): array => json_decode($line, true, 512, JSON_THROW_ON_ERROR), $lines);
+    };
+});
+
+afterEach(function (): void {
+    removeTempTestDir($this->configDir ?? null);
+    removeTempTestDir($this->dataDir ?? null);
+    removeTempTestDir($this->fakeBinDir ?? null);
+    removeTempTestDir($this->repoDir ?? null);
+});
+
+it('runs ask_agent in linked repo with plan mode, builds prompt with context+history+question, streams chunks without thoughts, reports files_read, and leaves git clean', function (): void {
+    ($this->installAgy)('ask_success');
+    $headBefore = trim((new Process(['git', '-C', $this->repoDir, 'rev-parse', 'HEAD']))->mustRun()->getOutput());
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 301, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 81], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/301/claim' => Http::response([
+            'job' => ['id' => 301, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 81], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/81' => Http::response([
+            'ask' => [
+                'id' => 81,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'ADR-001: Keep companion stateless.',
+                'history' => [
+                    ['role' => 'user', 'content' => 'What stack is this?'],
+                    ['role' => 'assistant', 'content' => 'Laravel Zero CLI.'],
+                ],
+                'question' => 'What does README.md say?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/81/chunks' => Http::response([
+            'appended' => 2,
+            'last_sequence' => 2,
+            'message_status' => 'pending',
+        ], 201),
+        'https://keystone.test/api/companion/asks/81/finish' => Http::response([
+            'message' => [
+                'id' => 81,
+                'status' => 'completed',
+                'model' => 'Antigravity',
+                'files_read' => ['README.md'],
+            ],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $logEntries = ($this->readLog)();
+    $started = collect($logEntries)->firstWhere('event', 'started');
+    $received = collect($logEntries)->where('event', 'received')->pluck('message');
+
+    expect($started['argv'])->toBe(['acp', '--disable-telemetry'])
+        ->and(realpath($started['cwd']))->toBe(realpath($this->repoDir))
+        ->and($received->pluck('method')->filter()->values()->all())->toBe([
+            'initialize',
+            'session/new',
+            'session/set_mode',
+            'session/prompt',
+        ]);
+
+    $setMode = $received->first(fn (array $m): bool => ($m['method'] ?? null) === 'session/set_mode');
+    $prompt = $received->first(fn (array $m): bool => ($m['method'] ?? null) === 'session/prompt');
+    $promptText = $prompt['params']['prompt'][0]['text'] ?? '';
+
+    expect($setMode['params']['modeId'])->toBe('plan')
+        ->and($promptText)->toContain('ADR-001: Keep companion stateless.')
+        ->and($promptText)->toContain('What stack is this?')
+        ->and($promptText)->toContain('Laravel Zero CLI.')
+        ->and($promptText)->toContain('What does README.md say?');
+
+    $chunkRequests = collect(Http::recorded())
+        ->map(fn (array $pair): Request => $pair[0])
+        ->filter(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/81/chunks')
+        ->values();
+
+    expect($chunkRequests)->not->toBeEmpty();
+
+    $allChunks = $chunkRequests->flatMap(fn (Request $r): array => $r['chunks'])->values()->all();
+    $combinedText = implode('', array_column($allChunks, 'text'));
+
+    expect($combinedText)->toBe('The README says Demo.')
+        ->and($combinedText)->not->toContain('Secret internal thought')
+        ->and(array_column($allChunks, 'sequence'))->toBe([1, 2]);
+
+    Http::assertSent(function (Request $request): bool {
+        return $request->url() === 'https://keystone.test/api/companion/asks/81/finish'
+            && $request['status'] === 'completed'
+            && $request['usage'] === ['input_tokens' => 300, 'output_tokens' => 45]
+            && $request['files_read'] === ['README.md'];
+    });
+
+    // No worktrees, branches, or git writes in the linked repository.
+    expect(is_dir($this->dataDir.'/worktrees'))->toBeFalse();
+    $gitStatus = trim((new Process(['git', '-C', $this->repoDir, 'status', '--porcelain']))->mustRun()->getOutput());
+    $branches = trim((new Process(['git', '-C', $this->repoDir, 'branch', '--format=%(refname:short)']))->mustRun()->getOutput());
+    $headAfter = trim((new Process(['git', '-C', $this->repoDir, 'rev-parse', 'HEAD']))->mustRun()->getOutput());
+
+    expect($gitStatus)->toBe('')
+        ->and($branches)->toBe('main')
+        ->and($headAfter)->toBe($headBefore);
+});
+
+it('fails the ask when setting plan mode returns an error', function (): void {
+    ($this->installAgy)('set_mode_error');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 302, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 82], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/302/claim' => Http::response([
+            'job' => ['id' => 302, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 82], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/82' => Http::response([
+            'ask' => [
+                'id' => 82,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Explain?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/82/finish' => Http::response([
+            'message' => ['id' => 82, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $methods = collect(($this->readLog)())
+        ->where('event', 'received')
+        ->pluck('message.method')
+        ->filter()
+        ->values()
+        ->all();
+
+    expect($methods)->toBe(['initialize', 'session/new', 'session/set_mode']);
+
+    Http::assertSent(function (Request $request): bool {
+        return $request->url() === 'https://keystone.test/api/companion/asks/82/finish'
+            && $request['status'] === 'failed'
+            && str_contains((string) $request['failure_reason'], 'plan');
+    });
+});
+
+it('immediately auto-rejects every session/request_permission with a reject optionId and never allows', function (): void {
+    ($this->installAgy)('ask_permission');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 303, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 83], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/303/claim' => Http::response([
+            'job' => ['id' => 303, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 83], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/83' => Http::response([
+            'ask' => [
+                'id' => 83,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Run tests?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/83/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+        ], 201),
+        'https://keystone.test/api/companion/asks/83/finish' => Http::response([
+            'message' => ['id' => 83, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $permResponses = collect(($this->readLog)())
+        ->where('event', 'received')
+        ->pluck('message')
+        ->filter(fn (array $m): bool => ! isset($m['method']) && ($m['id'] ?? null) === 'ask-perm-1')
+        ->values();
+
+    expect($permResponses)->toHaveCount(1)
+        ->and($permResponses->first()['result']['outcome'])->toBe([
+            'outcome' => 'selected',
+            'optionId' => 'reject-plan',
+        ]);
+
+    Http::assertNotSent(fn (Request $r): bool => str_contains($r->url(), '/permissions'));
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/83/finish' && $r['status'] === 'completed');
+});
+
+it('batches ask chunks respecting 100-item count cap, strictly increasing sequence, and transient retry', function (): void {
+    ($this->installAgy)('ask_many_chunks');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 304, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 84], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/304/claim' => Http::response([
+            'job' => ['id' => 304, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 84], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/84' => Http::response([
+            'ask' => [
+                'id' => 84,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Stream many chunks',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/84/chunks' => Http::sequence()
+            ->push(['message' => 'Temporary 500'], 500)
+            ->push(['appended' => 100, 'last_sequence' => 100, 'message_status' => 'pending'], 201)
+            ->push(['appended' => 25, 'last_sequence' => 125, 'message_status' => 'pending'], 201),
+        'https://keystone.test/api/companion/asks/84/finish' => Http::response([
+            'message' => ['id' => 84, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $chunkRequests = collect(Http::recorded())
+        ->map(fn (array $pair): Request => $pair[0])
+        ->filter(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/84/chunks')
+        ->values();
+
+    expect($chunkRequests)->toHaveCount(3)
+        ->and(count($chunkRequests[0]['chunks']))->toBe(100)
+        ->and(count($chunkRequests[1]['chunks']))->toBe(100)
+        ->and(count($chunkRequests[2]['chunks']))->toBe(25);
+
+    $delivered = array_merge($chunkRequests[1]['chunks'], $chunkRequests[2]['chunks']);
+    expect(array_column($delivered, 'sequence'))->toBe(range(1, 125))
+        ->and(implode('', array_column($delivered, 'text')))->not->toContain('Ignored thought');
+});
+
+it('splits and batches oversized ask chunks within the 32768-byte per-request cap', function (): void {
+    ($this->installAgy)('ask_oversized_chunks');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 305, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 85], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/305/claim' => Http::response([
+            'job' => ['id' => 305, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 85], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/85' => Http::response([
+            'ask' => [
+                'id' => 85,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Stream oversized chunks',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/85/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+        ], 201),
+        'https://keystone.test/api/companion/asks/85/finish' => Http::response([
+            'message' => ['id' => 85, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $chunkRequests = collect(Http::recorded())
+        ->map(fn (array $pair): Request => $pair[0])
+        ->filter(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/85/chunks')
+        ->values();
+
+    expect($chunkRequests->count())->toBeGreaterThanOrEqual(3);
+
+    $allDelivered = [];
+    foreach ($chunkRequests as $req) {
+        $batchBytes = array_sum(array_map(static fn (array $c): int => strlen($c['text']), $req['chunks']));
+        expect($batchBytes)->toBeLessThanOrEqual(32768);
+        array_push($allDelivered, ...$req['chunks']);
+    }
+
+    $sequences = array_column($allDelivered, 'sequence');
+    expect($sequences)->toBe(range(1, count($allDelivered)))
+        ->and(implode('', array_column($allDelivered, 'text')))->toBe(
+            str_repeat('A', 40000).str_repeat('B', 20000).str_repeat('C', 20000),
+        );
+});
+
+it('converts tool_call read paths to repo-relative, drops outside-repo/symlinks, dedupes, and caps at 50', function (): void {
+    $realRepo = realpath($this->repoDir);
+    symlink('/etc/hosts', $realRepo.'/outside-link');
+
+    $paths = [
+        ['kind' => 'read', 'path' => $realRepo.'/docs/../README.md', 'update' => 'tool_call'],
+        ['kind' => 'read', 'path' => 'docs/guide.md', 'update' => 'tool_call_update'],
+        ['kind' => 'read', 'path' => $realRepo.'/README.md', 'update' => 'tool_call'], // duplicate
+        ['kind' => 'read', 'path' => '/etc/passwd', 'update' => 'tool_call'],
+        ['kind' => 'read', 'path' => '../other-repo/.env', 'update' => 'tool_call'],
+        ['kind' => 'read', 'path' => $realRepo.'-sibling/file.php', 'update' => 'tool_call'],
+        ['kind' => 'read', 'path' => $realRepo.'/outside-link', 'update' => 'tool_call'],
+        ['kind' => 'read', 'path' => '~/.gemini/settings.json', 'update' => 'tool_call'],
+        ['kind' => 'edit', 'path' => $realRepo.'/ignored-edit.php', 'update' => 'tool_call'],
+        ['kind' => 'execute', 'path' => $realRepo.'/ignored-exec.php', 'update' => 'tool_call'],
+    ];
+
+    for ($i = 1; $i <= 55; $i++) {
+        $paths[] = ['kind' => 'read', 'path' => "{$realRepo}/src/File{$i}.php", 'update' => 'tool_call'];
+    }
+
+    ($this->installAgy)('ask_files_read', [
+        'FAKE_ACP_READ_PATHS' => json_encode($paths, JSON_THROW_ON_ERROR),
+    ]);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 306, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 86], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/306/claim' => Http::response([
+            'job' => ['id' => 306, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 86], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/86' => Http::response([
+            'ask' => [
+                'id' => 86,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'List files',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/86/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+        ], 201),
+        'https://keystone.test/api/companion/asks/86/finish' => Http::response([
+            'message' => ['id' => 86, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $finishRequest = collect(Http::recorded())
+        ->map(fn (array $pair): Request => $pair[0])
+        ->first(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/86/finish');
+
+    expect($finishRequest)->not->toBeNull()
+        ->and($finishRequest['files_read'])->toHaveCount(50)
+        ->and($finishRequest['files_read'][0])->toBe('README.md')
+        ->and($finishRequest['files_read'][1])->toBe('docs/guide.md')
+        ->and($finishRequest['files_read'][2])->toBe('src/File1.php')
+        ->and($finishRequest['files_read'])->not->toContain('/etc/passwd')
+        ->and($finishRequest['files_read'])->not->toContain('outside-link')
+        ->and($finishRequest['files_read'])->not->toContain('ignored-edit.php')
+        ->and($finishRequest['files_read'])->not->toContain('ignored-exec.php');
+});
+
+it('finishes failed with a short user-facing reason when the agent crashes during an ask', function (): void {
+    ($this->installAgy)('crash_during_prompt');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 307, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 87], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/307/claim' => Http::response([
+            'job' => ['id' => 307, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 87], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/87' => Http::response([
+            'ask' => [
+                'id' => 87,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Crash?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/87/finish' => Http::response([
+            'message' => ['id' => 87, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    Http::assertSent(function (Request $request): bool {
+        return $request->url() === 'https://keystone.test/api/companion/asks/87/finish'
+            && $request['status'] === 'failed'
+            && filled($request['failure_reason'])
+            && strlen((string) $request['failure_reason']) <= 1000;
+    });
+});
+
+it('sends session/cancel, stops the process, and finishes failed when the 5-minute ask timeout elapses', function (string $scenario): void {
+    ($this->installAgy)($scenario);
+    $this->advanceStepCallback = function (): int {
+        $chunkPosted = collect(Http::recorded())
+            ->contains(fn (array $pair): bool => $pair[0]->url() === 'https://keystone.test/api/companion/asks/88/chunks');
+
+        return $chunkPosted ? 120 : 2;
+    };
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 308, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 88], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/308/claim' => Http::response([
+            'job' => ['id' => 308, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 88], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/88' => Http::response([
+            'ask' => [
+                'id' => 88,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Hang forever',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/88/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+        ], 201),
+        'https://keystone.test/api/companion/asks/88/finish' => Http::response([
+            'message' => ['id' => 88, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $cancelNotification = collect(($this->readLog)())
+        ->where('event', 'received')
+        ->pluck('message')
+        ->first(fn (array $m): bool => ($m['method'] ?? null) === 'session/cancel');
+
+    expect($cancelNotification)->not->toBeNull();
+
+    Http::assertSent(function (Request $request): bool {
+        return $request->url() === 'https://keystone.test/api/companion/asks/88/finish'
+            && $request['status'] === 'failed'
+            && str_contains(strtolower((string) $request['failure_reason']), 'timed out');
+    });
+})->with([
+    'agent exits on session/cancel' => ['ask_hang'],
+    'agent ignores session/cancel' => ['ask_hang_ignore_cancel'],
+]);
+
+it('fails the ask without spawning agy when the project is not linked', function (): void {
+    ($this->installAgy)('ask_success');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 309, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 89], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/309/claim' => Http::response([
+            'job' => ['id' => 309, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 89], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/89' => Http::response([
+            'ask' => [
+                'id' => 89,
+                'ai_conversation_id' => 12,
+                'project_id' => 999,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Unlinked project?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/89/finish' => Http::response([
+            'message' => ['id' => 89, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    expect(($this->readLog)())->toBe([]);
+
+    Http::assertSent(function (Request $request): bool {
+        return $request->url() === 'https://keystone.test/api/companion/asks/89/finish'
+            && $request['status'] === 'failed'
+            && str_contains((string) $request['failure_reason'], '999');
+    });
+});
+
+it('runs an ask concurrently with an active agent run, enforces one ask at a time, and keeps heartbeats and permission polling independent', function (): void {
+    ($this->installAgy)('ask_success');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 401, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 91], 'status' => 'pending'],
+                    ['id' => 402, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 92], 'status' => 'pending'],
+                    ['id' => 403, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 93], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/401/claim' => Http::response([
+            'job' => ['id' => 401, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 91], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/402/claim' => Http::response([
+            'job' => ['id' => 402, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 92], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/91' => Http::response([
+            'run' => [
+                'id' => 91,
+                'agent' => 'antigravity',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-91',
+                'prompt' => 'Run concurrently',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/91/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/91/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/91/finish' => Http::response([
+            'run' => ['id' => 91, 'status' => 'completed'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/401/complete' => Http::response([
+            'job' => ['id' => 401, 'status' => 'completed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/92' => Http::response([
+            'ask' => [
+                'id' => 92,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Concurrent ask?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/92/chunks' => Http::response([
+            'appended' => 2,
+            'last_sequence' => 2,
+            'message_status' => 'pending',
+        ], 201),
+        'https://keystone.test/api/companion/asks/92/finish' => Http::response([
+            'message' => ['id' => 92, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    // Job 403 (second concurrent ask) was NOT claimed while 402 was active.
+    Http::assertNotSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/jobs/403/claim');
+
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/runs/91/permissions/decisions');
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/runs/91/finish' && $r['status'] === 'completed');
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/92/finish' && $r['status'] === 'completed');
+
+    $startedEntries = collect(($this->readLog)())->where('event', 'started')->values();
+    expect($startedEntries)->toHaveCount(2);
+
+    $cwds = $startedEntries->map(fn (array $e): string => (string) realpath($e['cwd']))->all();
+    expect($cwds)->toContain(realpath($this->repoDir))
+        ->and($cwds)->toContain(realpath($this->dataDir.'/worktrees/run-91'));
+
+    $gitStatus = trim((new Process(['git', '-C', $this->repoDir, 'status', '--porcelain']))->mustRun()->getOutput());
+    expect($gitStatus)->toBe('');
+});
