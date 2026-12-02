@@ -8,6 +8,7 @@ use App\Services\Acp\AcpClient;
 use App\Services\Acp\AcpPermissionOptions;
 use App\Services\Acp\AcpSessionLifecycle;
 use App\Services\Acp\AgentEventMapper;
+use App\Services\Acp\AskToolUsageTracker;
 use Carbon\CarbonImmutable;
 
 class ActiveAgentAsk
@@ -40,6 +41,8 @@ class ActiveAgentAsk
 
     private readonly AcpSessionLifecycle $lifecycle;
 
+    private readonly AskToolUsageTracker $toolTracker;
+
     private readonly string $realRepoPath;
 
     private readonly CarbonImmutable $startedAt;
@@ -63,6 +66,7 @@ class ActiveAgentAsk
     /**
      * @var array<string, array{
      *     rpcId: int|string,
+     *     toolCall: array<string, mixed>,
      *     options: list<array{optionId: string, name: string, kind: string}>,
      *     requestedAt: CarbonImmutable,
      * }>
@@ -125,6 +129,7 @@ class ActiveAgentAsk
         $this->startedAt = $clock->now();
         $this->setupStartedAt = $setupStartedAt ?? $this->startedAt;
         $this->lastActivityAt = $this->startedAt;
+        $this->toolTracker = new AskToolUsageTracker;
         $this->lifecycle = new AcpSessionLifecycle(
             acp: $acp,
             workingDirectory: $repoPath,
@@ -289,6 +294,7 @@ class ActiveAgentAsk
                         'optionId' => $decision->chosenOptionId,
                     ],
                 ]);
+                $this->toolTracker->recordPermissionOutcome($decision->acpRequestId, $pending['toolCall'], $decision->status);
                 $this->lastActivityAt = $now;
                 unset($this->pendingPermissions[$decision->acpRequestId]);
 
@@ -297,6 +303,7 @@ class ActiveAgentAsk
 
             if ($decision->status === 'expired') {
                 $this->acp->sendResponse($pending['rpcId'], AcpPermissionOptions::rejectOutcome($pending['options']));
+                $this->toolTracker->recordPermissionOutcome($decision->acpRequestId, $pending['toolCall'], 'denied');
                 $this->lastActivityAt = $now;
                 unset($this->pendingPermissions[$decision->acpRequestId]);
             }
@@ -400,6 +407,7 @@ class ActiveAgentAsk
             'status' => $this->finalStatus,
             'usage' => $this->usage,
             'files_read' => $this->filesRead,
+            'tools_used' => $this->toolTracker->buildToolsUsedPayload($this->filesRead),
         ];
 
         $modelUsed = $this->lifecycle->currentModelId();
@@ -461,6 +469,8 @@ class ActiveAgentAsk
                 $this->filesRead[] = $relative;
             }
         }
+
+        $this->toolTracker->recordSessionUpdate($params);
 
         $update = $params['update'] ?? null;
         if (is_array($update) && ($update['sessionUpdate'] ?? null) === 'usage_update' && is_array($update['usage'] ?? null)) {
@@ -528,6 +538,10 @@ class ActiveAgentAsk
         $options = AcpPermissionOptions::parse($params);
 
         if ($this->cancelling || $options === []) {
+            if (! $this->cancelling) {
+                $this->toolTracker->recordPermissionOutcome($acpRequestId, $toolCall, 'denied');
+            }
+
             $this->acp->sendResponse($rawId, [
                 'outcome' => ['outcome' => 'cancelled'],
             ]);
@@ -541,6 +555,7 @@ class ActiveAgentAsk
 
         $this->pendingPermissions[$acpRequestId] = [
             'rpcId' => $rawId,
+            'toolCall' => $toolCall,
             'options' => $options,
             'requestedAt' => $now,
         ];
@@ -624,6 +639,7 @@ class ActiveAgentAsk
             }
 
             $this->acp->sendResponse($pending['rpcId'], AcpPermissionOptions::rejectOutcome($pending['options']));
+            $this->toolTracker->recordPermissionOutcome($acpRequestId, $pending['toolCall'], 'denied');
             $this->lastActivityAt = $now;
             unset($this->pendingPermissions[$acpRequestId], $this->unreportedPermissions[$acpRequestId]);
         }

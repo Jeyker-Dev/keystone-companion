@@ -227,7 +227,8 @@ it('runs ask_agent in linked repo with plan mode, builds prompt with context+his
         return $request->url() === 'https://keystone.test/api/companion/asks/81/finish'
             && $request['status'] === 'completed'
             && $request['usage'] === ['input_tokens' => 300, 'output_tokens' => 45]
-            && $request['files_read'] === ['README.md'];
+            && $request['files_read'] === ['README.md']
+            && ($request['tools_used']['files_read'] ?? null) === ['README.md'];
     });
 
     // No worktrees, branches, or git writes in the linked repository.
@@ -1165,3 +1166,113 @@ it('stops ask and sends no further chunk batches when chunks endpoint returns ca
     'hanging ask cancelled on first chunk' => ['ask_hang'],
     'multi-batch chunks cancelled on first batch' => ['ask_oversized_chunks'],
 ]);
+
+it('reports tools_used with files_read, mcp_calls, and commands alongside top-level files_read on finish', function (): void {
+    ($this->installAgy)('ask_tools_used');
+
+    $reportedPermissions = [];
+    $deliveredIds = [];
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 315, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 98], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/315/claim' => Http::response([
+            'job' => ['id' => 315, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 98], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/98' => Http::response([
+            'ask' => [
+                'id' => 98,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Run tools and report usage',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/98/permissions' => function (Request $request) use (&$reportedPermissions) {
+            $id = count($reportedPermissions) + 960;
+            $reportedPermissions[] = [
+                'id' => $id,
+                'acp_request_id' => $request['acp_request_id'],
+            ];
+
+            return Http::response([
+                'permission' => ['id' => $id, 'acp_request_id' => $request['acp_request_id'], 'status' => 'pending'],
+            ], 201);
+        },
+        'https://keystone.test/api/companion/asks/98/permissions/decisions' => function () use (&$reportedPermissions, &$deliveredIds) {
+            $decisions = [];
+            $outcomeByRequest = [
+                'tu-perm-1' => ['allowed', 'allow-cmd'],
+                'tu-perm-2' => ['allowed', 'allow-cmd'],
+                'tu-perm-3' => ['denied', 'reject-plan'],
+                'tu-perm-4' => ['allowed', 'allow-cmd'],
+                'tu-perm-5' => ['denied', 'reject-plan'],
+            ];
+
+            foreach ($reportedPermissions as $entry) {
+                $acpId = $entry['acp_request_id'];
+                if (isset($deliveredIds[$acpId])) {
+                    continue;
+                }
+
+                $deliveredIds[$acpId] = true;
+                [$status, $optionId] = $outcomeByRequest[$acpId];
+                $decisions[] = [
+                    'id' => $entry['id'],
+                    'acp_request_id' => $acpId,
+                    'status' => $status,
+                    'chosen_option_id' => $optionId,
+                ];
+            }
+
+            return Http::response([
+                'cancel_requested' => false,
+                'decisions' => $decisions,
+            ], 200);
+        },
+        'https://keystone.test/api/companion/asks/98/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+            'cancel_requested' => false,
+        ], 201),
+        'https://keystone.test/api/companion/asks/98/finish' => Http::response([
+            'message' => ['id' => 98, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $finishRequest = collect(Http::recorded())
+        ->map(fn (array $pair): Request => $pair[0])
+        ->first(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/98/finish');
+
+    expect($finishRequest)->not->toBeNull()
+        ->and($finishRequest['status'])->toBe('completed')
+        ->and($finishRequest['files_read'])->toBe([
+            '.agents/skills/clean-code/SKILL.md',
+            'README.md',
+        ])
+        ->and($finishRequest['tools_used']['files_read'] ?? null)->toBe([
+            '.agents/skills/clean-code/SKILL.md',
+            'README.md',
+        ])
+        ->and($finishRequest['tools_used']['mcp_calls'] ?? null)->toBe([
+            ['server' => 'mcp', 'tool' => 'mem_context', 'outcome' => 'failed'],
+            ['server' => 'engram', 'tool' => 'mem_search', 'outcome' => 'allowed'],
+            ['server' => 'keystone', 'tool' => 'add_task', 'outcome' => 'denied'],
+        ])
+        ->and($finishRequest['tools_used']['commands'] ?? null)->toBe([
+            ['text' => 'php artisan test --compact', 'outcome' => 'allowed'],
+            ['text' => 'vendor/bin/pest --fail', 'outcome' => 'failed'],
+            ['text' => 'rm -rf tmp', 'outcome' => 'denied'],
+        ]);
+});
