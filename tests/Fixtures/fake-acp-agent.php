@@ -12,6 +12,7 @@ $crashOnceFile = getenv('FAKE_ACP_CRASH_ONCE_FILE') ?: null;
 $exitAfterPrompt = is_numeric(getenv('FAKE_ACP_EXIT_AFTER_PROMPT')) ? (int) getenv('FAKE_ACP_EXIT_AFTER_PROMPT') : null;
 $hangOnProbe = getenv('FAKE_ACP_HANG_ON_PROBE') === '1';
 $crashOnProbe = getenv('FAKE_ACP_CRASH_ON_PROBE') === '1';
+$finishFile = getenv('FAKE_ACP_FINISH_FILE') ?: null;
 $isProbeProcess = str_contains((string) getcwd(), 'keystone-model-probe-');
 
 $log = static function (array $entry) use ($logFile): void {
@@ -42,9 +43,39 @@ if ($scenario === 'crash_on_start' || ($crashOnProbe && $isProbeProcess)) {
 
 $sessionId = 'sess-fake-1';
 $pendingPermissionPromptId = null;
+$pendingFinishMessages = null;
 $promptCount = 0;
 
-while (($line = fgets(STDIN)) !== false) {
+$readLine = static function () use ($finishFile, &$pendingFinishMessages, &$pendingPermissionPromptId, $send): string|false {
+    if (! is_string($finishFile) || $finishFile === '') {
+        return fgets(STDIN);
+    }
+
+    while (true) {
+        if ($pendingFinishMessages !== null && is_file($finishFile)) {
+            foreach ($pendingFinishMessages as $message) {
+                $send($message);
+            }
+            $pendingFinishMessages = null;
+            $pendingPermissionPromptId = null;
+        }
+
+        $read = [STDIN];
+        $write = null;
+        $except = null;
+        $ready = @stream_select($read, $write, $except, 0, 10_000);
+
+        if ($ready === false) {
+            return false;
+        }
+
+        if ($ready > 0) {
+            return fgets(STDIN);
+        }
+    }
+};
+
+while (($line = $readLine()) !== false) {
     $trimmed = trim($line);
     if ($trimmed === '') {
         continue;
@@ -191,7 +222,7 @@ while (($line = fgets(STDIN)) !== false) {
             $outcome = $decoded['result']['outcome']['outcome'] ?? 'unknown';
             $optionId = $decoded['result']['outcome']['optionId'] ?? null;
 
-            $send([
+            $chunkMessage = [
                 'jsonrpc' => '2.0',
                 'method' => 'session/update',
                 'params' => [
@@ -204,21 +235,28 @@ while (($line = fgets(STDIN)) !== false) {
                         ],
                     ],
                 ],
-            ]);
+            ];
 
             $stopReason = $outcome === 'cancelled' ? 'cancelled' : 'end_turn';
-            $send([
+            $resultMessage = [
                 'jsonrpc' => '2.0',
                 'id' => $pendingPermissionPromptId,
                 'result' => [
                     'stopReason' => $stopReason,
                     'usage' => ['input_tokens' => 50, 'output_tokens' => 25],
                 ],
-            ]);
-            $pendingPermissionPromptId = null;
+            ];
 
-            if ($outcome === 'cancelled') {
-                exit(0);
+            if (is_string($finishFile) && $finishFile !== '' && $outcome !== 'cancelled') {
+                $pendingFinishMessages = [$chunkMessage, $resultMessage];
+            } else {
+                $send($chunkMessage);
+                $send($resultMessage);
+                $pendingPermissionPromptId = null;
+
+                if ($outcome === 'cancelled') {
+                    exit(0);
+                }
             }
         }
 
@@ -876,6 +914,33 @@ while (($line = fgets(STDIN)) !== false) {
                     ],
                 ],
             ]);
+
+            continue;
+        }
+
+        if ($scenario === 'wait_file') {
+            $pendingPermissionPromptId = $id;
+            $pendingFinishMessages = [
+                [
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => $sessionId,
+                        'update' => [
+                            'sessionUpdate' => 'agent_message_chunk',
+                            'content' => ['type' => 'text', 'text' => 'Completed after waiting.'],
+                        ],
+                    ],
+                ],
+                [
+                    'jsonrpc' => '2.0',
+                    'id' => $id,
+                    'result' => [
+                        'stopReason' => 'end_turn',
+                        'usage' => ['input_tokens' => 20, 'output_tokens' => 10],
+                    ],
+                ],
+            ];
 
             continue;
         }

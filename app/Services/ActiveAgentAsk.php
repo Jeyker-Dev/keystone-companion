@@ -154,6 +154,14 @@ class ActiveAgentAsk
         return $this->lifecycle->isFinished();
     }
 
+    public function hasPendingPermissions(): bool
+    {
+        return ! $this->isFinished()
+            && ! $this->cancelling
+            && $this->lifecycle->isPrompting()
+            && $this->pendingPermissions !== [];
+    }
+
     public function pump(string $serverUrl, string $token): void
     {
         if ($this->isFinished()) {

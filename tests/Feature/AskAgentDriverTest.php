@@ -77,6 +77,11 @@ beforeEach(function (): void {
         public function sleepMilliseconds(int $milliseconds, ?callable $shouldStop = null): void
         {
             usleep(15_000);
+            if (is_callable($this->testCase->sleepMillisecondsCallback ?? null)) {
+                ($this->testCase->sleepMillisecondsCallback)($milliseconds);
+
+                return;
+            }
             $advance = is_callable($this->testCase->advanceStepCallback ?? null)
                 ? ($this->testCase->advanceStepCallback)()
                 : $this->testCase->stepAdvanceSeconds;
@@ -1275,4 +1280,206 @@ it('reports tools_used with files_read, mcp_calls, and commands alongside top-le
             ['text' => 'vendor/bin/pest --fail', 'outcome' => 'failed'],
             ['text' => 'rm -rf tmp', 'outcome' => 'denied'],
         ]);
+});
+
+it('polls ask decisions every 500 ms while a permission is pending, reverts to 2 s after decision, and applies the decision once', function (string $decisionStatus, ?string $optionId): void {
+    $finishFile = $this->dataDir.'/finish-ask.flag';
+    ($this->installAgy)('ask_permission', ['FAKE_ACP_FINISH_FILE' => $finishFile]);
+
+    $pumpIntervals = [];
+    $permissionPostedAt = null;
+    $decidedAt = null;
+    $finishAt = null;
+    $decisionPollTimes = [];
+    $pendingPollsBeforeDecision = 0;
+
+    $this->sleepMillisecondsCallback = function (int $milliseconds) use (&$pumpIntervals, &$finishAt, $finishFile): void {
+        $pumpIntervals[] = $milliseconds;
+        $this->clock->advanceMilliseconds($milliseconds);
+
+        if ($finishAt !== null && $this->clock->now()->gte($finishAt) && ! is_file($finishFile)) {
+            touch($finishFile);
+        }
+    };
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 316, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 99], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/316/claim' => Http::response([
+            'job' => ['id' => 316, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 99], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/99' => Http::response([
+            'ask' => [
+                'id' => 99,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Fast decision poll?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/99/permissions' => function () use (&$permissionPostedAt) {
+            $permissionPostedAt = $this->clock->now();
+
+            return Http::response([
+                'permission' => ['id' => 970, 'acp_request_id' => 'ask-perm-1', 'status' => 'pending'],
+            ], 201);
+        },
+        'https://keystone.test/api/companion/asks/99/permissions/decisions' => function () use (
+            &$permissionPostedAt,
+            &$decidedAt,
+            &$finishAt,
+            &$decisionPollTimes,
+            &$pendingPollsBeforeDecision,
+            $decisionStatus,
+            $optionId,
+        ) {
+            $decisionPollTimes[] = $this->clock->now();
+
+            if ($permissionPostedAt === null) {
+                return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+            }
+
+            if ($decidedAt === null) {
+                $pendingPollsBeforeDecision++;
+
+                if ($pendingPollsBeforeDecision < 4) {
+                    return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+                }
+
+                $decidedAt = $this->clock->now();
+                $finishAt = $decidedAt->addMilliseconds(4500);
+            }
+
+            return Http::response([
+                'cancel_requested' => false,
+                'decisions' => [
+                    [
+                        'id' => 970,
+                        'acp_request_id' => 'ask-perm-1',
+                        'status' => $decisionStatus,
+                        'chosen_option_id' => $optionId,
+                    ],
+                ],
+            ], 200);
+        },
+        'https://keystone.test/api/companion/asks/99/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+            'cancel_requested' => false,
+        ], 201),
+        'https://keystone.test/api/companion/asks/99/finish' => Http::response([
+            'message' => ['id' => 99, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    expect($pumpIntervals)->not->toBeEmpty()
+        ->and(array_values(array_unique($pumpIntervals)))->toBe([100])
+        ->and($permissionPostedAt)->not->toBeNull()
+        ->and($decidedAt)->not->toBeNull();
+
+    $pendingPolls = array_values(array_filter(
+        $decisionPollTimes,
+        fn (CarbonImmutable $t): bool => $t->gte($permissionPostedAt) && $t->lte($decidedAt),
+    ));
+
+    expect($pendingPolls)->toHaveCount(4)
+        ->and((int) $permissionPostedAt->diffInMilliseconds($pendingPolls[0]))->toBeLessThanOrEqual(500);
+
+    for ($i = 1; $i < count($pendingPolls); $i++) {
+        expect((int) $pendingPolls[$i - 1]->diffInMilliseconds($pendingPolls[$i]))->toBe(500);
+    }
+
+    $postDecisionPolls = array_values(array_filter(
+        $decisionPollTimes,
+        fn (CarbonImmutable $t): bool => $t->gt($decidedAt),
+    ));
+
+    expect($postDecisionPolls)->toHaveCount(2)
+        ->and((int) $decidedAt->diffInMilliseconds($postDecisionPolls[0]))->toBe(2000)
+        ->and((int) $postDecisionPolls[0]->diffInMilliseconds($postDecisionPolls[1]))->toBe(2000);
+
+    $permResponses = collect(($this->readLog)())
+        ->where('event', 'received')
+        ->pluck('message')
+        ->filter(fn (array $m): bool => ! isset($m['method']) && ($m['id'] ?? null) === 'ask-perm-1')
+        ->values();
+
+    expect($permResponses)->toHaveCount(1);
+})->with([
+    'allowed decision' => ['allowed', 'allow-cmd'],
+    'expired decision' => ['expired', null],
+]);
+
+it('keeps the 2 s decision poll interval on active asks when no permission is pending', function (): void {
+    $finishFile = $this->dataDir.'/finish-wait-ask.flag';
+    ($this->installAgy)('wait_file', ['FAKE_ACP_FINISH_FILE' => $finishFile]);
+
+    $finishAt = $this->clock->now()->addMilliseconds(6500);
+    $decisionPollTimes = [];
+
+    $this->sleepMillisecondsCallback = function (int $milliseconds) use ($finishAt, $finishFile): void {
+        $this->clock->advanceMilliseconds($milliseconds);
+
+        if ($this->clock->now()->gte($finishAt) && ! is_file($finishFile)) {
+            touch($finishFile);
+        }
+    };
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 317, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 100], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/317/claim' => Http::response([
+            'job' => ['id' => 317, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 100], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/100' => Http::response([
+            'ask' => [
+                'id' => 100,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Slow poll without permissions?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/100/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+            'cancel_requested' => false,
+        ], 201),
+        'https://keystone.test/api/companion/asks/100/permissions/decisions' => function () use (&$decisionPollTimes) {
+            $decisionPollTimes[] = $this->clock->now();
+
+            return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+        },
+        'https://keystone.test/api/companion/asks/100/finish' => Http::response([
+            'message' => ['id' => 100, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    expect(count($decisionPollTimes))->toBeGreaterThanOrEqual(2);
+
+    for ($i = 1; $i < count($decisionPollTimes); $i++) {
+        expect((int) $decisionPollTimes[$i - 1]->diffInMilliseconds($decisionPollTimes[$i]))->toBe(2000);
+    }
 });

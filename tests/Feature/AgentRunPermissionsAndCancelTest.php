@@ -75,6 +75,11 @@ beforeEach(function (): void {
         public function sleepMilliseconds(int $milliseconds, ?callable $shouldStop = null): void
         {
             usleep(15_000);
+            if (is_callable($this->testCase->sleepMillisecondsCallback ?? null)) {
+                ($this->testCase->sleepMillisecondsCallback)($milliseconds);
+
+                return;
+            }
             $advance = is_callable($this->testCase->advanceStepCallback ?? null)
                 ? ($this->testCase->advanceStepCallback)()
                 : $this->testCase->stepAdvanceSeconds;
@@ -82,9 +87,10 @@ beforeEach(function (): void {
         }
     });
 
-    $this->installAgy = function (string $scenario, ?string $touchFile = null): void {
+    $this->installAgy = function (string $scenario, ?string $touchFile = null, ?string $finishFile = null): void {
         $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
         $touchEnv = $touchFile !== null ? 'FAKE_ACP_TOUCH_FILE='.escapeshellarg($touchFile).' ' : '';
+        $finishEnv = $finishFile !== null ? 'FAKE_ACP_FINISH_FILE='.escapeshellarg($finishFile).' ' : '';
 
         $script = "#!/bin/sh\n"
             ."if [ \"\$1\" = \"--version\" ]; then\n"
@@ -94,6 +100,7 @@ beforeEach(function (): void {
             .'FAKE_ACP_SCENARIO='.escapeshellarg($scenario).' '
             .'FAKE_ACP_LOG='.escapeshellarg($this->logFile).' '
             .$touchEnv
+            .$finishEnv
             .'exec '.escapeshellarg(PHP_BINARY).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
 
         $path = $this->fakeBinDir.'/agy';
@@ -471,4 +478,208 @@ it('caps unified diff at 256 KB when finishing large edits while keeping the com
 
     $commitSubject = trim((new Process(['git', '-C', $worktreePath, 'log', '-1', '--pretty=%s']))->mustRun()->getOutput());
     expect($commitSubject)->toBe('chore(keystone): agent run 75');
+});
+
+it('polls run decisions every 500 ms while a permission is pending, reverts to 2 s after decision, and applies the decision once', function (string $decisionStatus, ?string $optionId): void {
+    $finishFile = $this->dataDir.'/finish-run.flag';
+    ($this->installAgy)('permission', finishFile: $finishFile);
+
+    $pumpIntervals = [];
+    $permissionPostedAt = null;
+    $decidedAt = null;
+    $finishAt = null;
+    $decisionPollTimes = [];
+    $pendingPollsBeforeDecision = 0;
+
+    $this->sleepMillisecondsCallback = function (int $milliseconds) use (&$pumpIntervals, &$finishAt, $finishFile): void {
+        $pumpIntervals[] = $milliseconds;
+        $this->clock->advanceMilliseconds($milliseconds);
+
+        if ($finishAt !== null && $this->clock->now()->gte($finishAt) && ! is_file($finishFile)) {
+            touch($finishFile);
+        }
+    };
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 206, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 76], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/206/claim' => Http::response([
+            'job' => ['id' => 206, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 76], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/76' => Http::response([
+            'run' => [
+                'id' => 76,
+                'agent' => 'antigravity',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-76',
+                'prompt' => 'Wait for fast permission poll',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/76/permissions' => function () use (&$permissionPostedAt) {
+            $permissionPostedAt = $this->clock->now();
+
+            return Http::response([
+                'permission' => ['id' => 910, 'acp_request_id' => 'perm-req-1', 'status' => 'pending'],
+            ], 201);
+        },
+        'https://keystone.test/api/companion/runs/76/permissions/decisions' => function () use (
+            &$permissionPostedAt,
+            &$decidedAt,
+            &$finishAt,
+            &$decisionPollTimes,
+            &$pendingPollsBeforeDecision,
+            $decisionStatus,
+            $optionId,
+        ) {
+            $decisionPollTimes[] = $this->clock->now();
+
+            if ($permissionPostedAt === null) {
+                return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+            }
+
+            if ($decidedAt === null) {
+                $pendingPollsBeforeDecision++;
+
+                if ($pendingPollsBeforeDecision < 4) {
+                    return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+                }
+
+                $decidedAt = $this->clock->now();
+                $finishAt = $decidedAt->addMilliseconds(4500);
+            }
+
+            return Http::response([
+                'cancel_requested' => false,
+                'decisions' => [
+                    [
+                        'id' => 910,
+                        'acp_request_id' => 'perm-req-1',
+                        'status' => $decisionStatus,
+                        'chosen_option_id' => $optionId,
+                    ],
+                ],
+            ], 200);
+        },
+        'https://keystone.test/api/companion/runs/76/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/76/finish' => Http::response([
+            'run' => ['id' => 76, 'status' => 'completed'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/206/complete' => Http::response([
+            'job' => ['id' => 206, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    expect($pumpIntervals)->not->toBeEmpty()
+        ->and(array_values(array_unique($pumpIntervals)))->toBe([100])
+        ->and($permissionPostedAt)->not->toBeNull()
+        ->and($decidedAt)->not->toBeNull();
+
+    $pendingPolls = array_values(array_filter(
+        $decisionPollTimes,
+        fn (CarbonImmutable $t): bool => $t->gte($permissionPostedAt) && $t->lte($decidedAt),
+    ));
+
+    expect($pendingPolls)->toHaveCount(4)
+        ->and((int) $permissionPostedAt->diffInMilliseconds($pendingPolls[0]))->toBeLessThanOrEqual(500);
+
+    for ($i = 1; $i < count($pendingPolls); $i++) {
+        expect((int) $pendingPolls[$i - 1]->diffInMilliseconds($pendingPolls[$i]))->toBe(500);
+    }
+
+    $postDecisionPolls = array_values(array_filter(
+        $decisionPollTimes,
+        fn (CarbonImmutable $t): bool => $t->gt($decidedAt),
+    ));
+
+    expect($postDecisionPolls)->toHaveCount(2)
+        ->and((int) $decidedAt->diffInMilliseconds($postDecisionPolls[0]))->toBe(2000)
+        ->and((int) $postDecisionPolls[0]->diffInMilliseconds($postDecisionPolls[1]))->toBe(2000);
+
+    $permissionResponses = collect(($this->readLog)())
+        ->where('event', 'received')
+        ->pluck('message')
+        ->filter(fn (array $msg): bool => ! isset($msg['method']) && ($msg['id'] ?? null) === 'perm-req-1')
+        ->values();
+
+    expect($permissionResponses)->toHaveCount(1);
+})->with([
+    'allowed decision' => ['allowed', 'allow'],
+    'expired decision' => ['expired', null],
+]);
+
+it('keeps the 2 s decision poll interval on active agent runs when no permission is pending', function (): void {
+    $finishFile = $this->dataDir.'/finish-wait-run.flag';
+    ($this->installAgy)('wait_file', finishFile: $finishFile);
+
+    $finishAt = $this->clock->now()->addMilliseconds(6500);
+    $decisionPollTimes = [];
+
+    $this->sleepMillisecondsCallback = function (int $milliseconds) use ($finishAt, $finishFile): void {
+        $this->clock->advanceMilliseconds($milliseconds);
+
+        if ($this->clock->now()->gte($finishAt) && ! is_file($finishFile)) {
+            touch($finishFile);
+        }
+    };
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 207, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 77], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/207/claim' => Http::response([
+            'job' => ['id' => 207, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 77], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/77' => Http::response([
+            'run' => [
+                'id' => 77,
+                'agent' => 'antigravity',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-77',
+                'prompt' => 'Run without permission requests',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/77/permissions/decisions' => function () use (&$decisionPollTimes) {
+            $decisionPollTimes[] = $this->clock->now();
+
+            return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+        },
+        'https://keystone.test/api/companion/runs/77/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/77/finish' => Http::response([
+            'run' => ['id' => 77, 'status' => 'completed'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/207/complete' => Http::response([
+            'job' => ['id' => 207, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    expect(count($decisionPollTimes))->toBeGreaterThanOrEqual(2);
+
+    for ($i = 1; $i < count($decisionPollTimes); $i++) {
+        expect((int) $decisionPollTimes[$i - 1]->diffInMilliseconds($decisionPollTimes[$i]))->toBe(2000);
+    }
 });

@@ -29,6 +29,8 @@ class RunCommand extends Command
 {
     public const int ACTIVE_POLL_INTERVAL_SECONDS = 2;
 
+    public const int PERMISSION_DECISION_POLL_INTERVAL_MILLISECONDS = 500;
+
     public const int ACTIVE_PUMP_INTERVAL_MILLISECONDS = 100;
 
     private const int BASE_BACKOFF_SECONDS = 5;
@@ -364,11 +366,12 @@ class RunCommand extends Command
         Clock $clock,
     ): ?ActiveAgentRun {
         $activeRun->pump($config->server, $config->token);
+        $nextRunPollAt = $this->clampPendingPermissionPollAt($nextRunPollAt, $clock, $activeRun->hasPendingPermissions());
 
         if ($now->gte($nextRunPollAt)) {
             $activeRun->flushEvents($config->server, $config->token);
             $activeRun->pollDecisionsAndTimeouts($config->server, $config->token);
-            $nextRunPollAt = $clock->now()->addSeconds(self::ACTIVE_POLL_INTERVAL_SECONDS);
+            $nextRunPollAt = $this->nextActivePollAt($clock, $activeRun->hasPendingPermissions());
         }
 
         if ($activeRun->isFinished()) {
@@ -390,11 +393,12 @@ class RunCommand extends Command
         ?WarmAskSession &$warmAskSession,
     ): ?ActiveAgentAsk {
         $activeAsk->pump($config->server, $config->token);
+        $nextAskPollAt = $this->clampPendingPermissionPollAt($nextAskPollAt, $clock, $activeAsk->hasPendingPermissions());
 
         if ($now->gte($nextAskPollAt)) {
             $activeAsk->flushChunks($config->server, $config->token);
             $activeAsk->pollDecisionsAndTimeouts($config->server, $config->token);
-            $nextAskPollAt = $clock->now()->addSeconds(self::ACTIVE_POLL_INTERVAL_SECONDS);
+            $nextAskPollAt = $this->nextActivePollAt($clock, $activeAsk->hasPendingPermissions());
         }
 
         if ($activeAsk->isFinished()) {
@@ -406,6 +410,27 @@ class RunCommand extends Command
         }
 
         return $activeAsk;
+    }
+
+    private function clampPendingPermissionPollAt(
+        CarbonImmutable $nextPollAt,
+        Clock $clock,
+        bool $hasPendingPermissions,
+    ): CarbonImmutable {
+        if (! $hasPendingPermissions) {
+            return $nextPollAt;
+        }
+
+        $fastPollAt = $clock->now()->addMilliseconds(self::PERMISSION_DECISION_POLL_INTERVAL_MILLISECONDS);
+
+        return $nextPollAt->gt($fastPollAt) ? $fastPollAt : $nextPollAt;
+    }
+
+    private function nextActivePollAt(Clock $clock, bool $hasPendingPermissions): CarbonImmutable
+    {
+        return $hasPendingPermissions
+            ? $clock->now()->addMilliseconds(self::PERMISSION_DECISION_POLL_INTERVAL_MILLISECONDS)
+            : $clock->now()->addSeconds(self::ACTIVE_POLL_INTERVAL_SECONDS);
     }
 
     private function startAgentRunJob(
