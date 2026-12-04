@@ -13,6 +13,7 @@ $exitAfterPrompt = is_numeric(getenv('FAKE_ACP_EXIT_AFTER_PROMPT')) ? (int) gete
 $hangOnProbe = getenv('FAKE_ACP_HANG_ON_PROBE') === '1';
 $crashOnProbe = getenv('FAKE_ACP_CRASH_ON_PROBE') === '1';
 $finishFile = getenv('FAKE_ACP_FINISH_FILE') ?: null;
+$streamDir = getenv('FAKE_ACP_STREAM_DIR') ?: null;
 $isProbeProcess = str_contains((string) getcwd(), 'keystone-model-probe-');
 
 $log = static function (array $entry) use ($logFile): void {
@@ -44,20 +45,66 @@ if ($scenario === 'crash_on_start' || ($crashOnProbe && $isProbeProcess)) {
 $sessionId = 'sess-fake-1';
 $pendingPermissionPromptId = null;
 $pendingFinishMessages = null;
+$activeStreamPromptId = null;
 $promptCount = 0;
 
-$readLine = static function () use ($finishFile, &$pendingFinishMessages, &$pendingPermissionPromptId, $send): string|false {
-    if (! is_string($finishFile) || $finishFile === '') {
+$readLine = static function () use ($finishFile, $streamDir, &$pendingFinishMessages, &$pendingPermissionPromptId, &$activeStreamPromptId, $send): string|false {
+    $hasFinishFile = is_string($finishFile) && $finishFile !== '';
+    $hasStreamDir = is_string($streamDir) && $streamDir !== '';
+
+    if (! $hasFinishFile && ! $hasStreamDir) {
         return fgets(STDIN);
     }
 
     while (true) {
-        if ($pendingFinishMessages !== null && is_file($finishFile)) {
+        if ($hasFinishFile && $pendingFinishMessages !== null && is_file($finishFile)) {
             foreach ($pendingFinishMessages as $message) {
                 $send($message);
             }
             $pendingFinishMessages = null;
             $pendingPermissionPromptId = null;
+        }
+
+        if ($hasStreamDir && $activeStreamPromptId !== null && is_dir($streamDir)) {
+            $files = glob($streamDir.'/*.json');
+
+            if (is_array($files) && $files !== []) {
+                sort($files, SORT_STRING);
+
+                foreach ($files as $file) {
+                    $raw = file_get_contents($file);
+
+                    if (! is_string($raw) || $raw === '') {
+                        @unlink($file);
+
+                        continue;
+                    }
+
+                    $item = json_decode($raw, true);
+
+                    if (! is_array($item)) {
+                        @unlink($file);
+
+                        continue;
+                    }
+
+                    if (($item['finish'] ?? false) === true) {
+                        $send([
+                            'jsonrpc' => '2.0',
+                            'id' => $activeStreamPromptId,
+                            'result' => [
+                                'stopReason' => 'end_turn',
+                                'usage' => ['input_tokens' => 25, 'output_tokens' => 15],
+                            ],
+                        ]);
+                        $activeStreamPromptId = null;
+                    } else {
+                        $send($item);
+                    }
+
+                    @unlink($file);
+                }
+            }
         }
 
         $read = [STDIN];
@@ -914,6 +961,16 @@ while (($line = $readLine()) !== false) {
                     ],
                 ],
             ]);
+
+            continue;
+        }
+
+        if ($scenario === 'ask_stream') {
+            $activeStreamPromptId = $id;
+
+            if (is_string($streamDir) && $streamDir !== '') {
+                file_put_contents($streamDir.'/prompted.flag', '1');
+            }
 
             continue;
         }

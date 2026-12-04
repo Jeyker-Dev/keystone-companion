@@ -162,6 +162,13 @@ class ActiveAgentAsk
             && $this->pendingPermissions !== [];
     }
 
+    public function hasQueuedChunks(): bool
+    {
+        return ! $this->cancelling
+            && ! $this->chunkStreamRejected
+            && $this->queuedChunks !== [];
+    }
+
     public function pump(string $serverUrl, string $token): void
     {
         if ($this->isFinished()) {

@@ -353,3 +353,156 @@ it('applies 500 ms permission polling independently per active run and active as
     expect(array_values(array_unique($this->sleeper->sleptMilliseconds)))->toBe([100])
         ->and($this->sleeper->sleptSeconds)->not->toBeEmpty();
 });
+
+it('flushes queued ask chunks at 300 ms separately from 2 s decision polls and skips empty ticks', function (): void {
+    $this->dataDir = createTempTestDir('keystone-companion-run-chunk-data');
+    $this->repoDir = createTempTestDir('keystone-companion-run-chunk-repo');
+    $streamDir = createTempTestDir('keystone-companion-run-chunk-stream');
+
+    try {
+        (new Process(['git', 'init', '-b', 'main', $this->repoDir]))->mustRun();
+        (new Process(['git', '-C', $this->repoDir, 'config', 'user.email', 'test@example.com']))->mustRun();
+        (new Process(['git', '-C', $this->repoDir, 'config', 'user.name', 'Test User']))->mustRun();
+        file_put_contents($this->repoDir.'/README.md', "# Demo\n");
+        (new Process(['git', '-C', $this->repoDir, 'add', 'README.md']))->mustRun();
+        (new Process(['git', '-C', $this->repoDir, 'commit', '-m', 'Initial commit']))->mustRun();
+
+        $store = new ConfigStore($this->configDir, $this->dataDir);
+        $store->save(new CompanionConfigData(
+            server: 'https://keystone.test',
+            token: 'kc_valid_device_token_12345',
+            links: [7 => realpath($this->repoDir)],
+        ));
+        $this->app->instance(ConfigStore::class, $store);
+
+        $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
+        $script = "#!/bin/sh\n"
+            ."if [ \"\$1\" = \"--version\" ]; then\n"
+            ."  echo 'antigravity-cli 1.5.20'\n"
+            ."  exit 0\n"
+            ."fi\n"
+            .'FAKE_ACP_SCENARIO=ask_stream '
+            .'FAKE_ACP_STREAM_DIR='.escapeshellarg($streamDir).' '
+            .'exec '.escapeshellarg(PHP_BINARY).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
+
+        $path = $this->fakeBinDir.'/agy';
+        file_put_contents($path, $script);
+        chmod($path, 0755);
+
+        $pushStream = static function (string $filename, array $payload) use ($streamDir): void {
+            $tmp = $streamDir.'/'.$filename.'.tmp';
+            $target = $streamDir.'/'.$filename.'.json';
+            file_put_contents($tmp, json_encode($payload, JSON_THROW_ON_ERROR));
+            rename($tmp, $target);
+
+            $deadline = microtime(true) + 0.5;
+            while (is_file($target) && microtime(true) < $deadline) {
+                usleep(2_000);
+            }
+            usleep(2_000);
+        };
+
+        $streamStartedAt = null;
+        $sentSteps = [];
+        $chunkTimes = [];
+        $decisionTimes = [];
+
+        $this->sleepMillisecondsCallback = function (int $milliseconds) use (
+            &$streamStartedAt,
+            &$sentSteps,
+            $streamDir,
+            $pushStream,
+        ): void {
+            $this->clock->advanceMilliseconds($milliseconds);
+
+            if (! is_file($streamDir.'/prompted.flag')) {
+                usleep(10_000);
+
+                return;
+            }
+
+            $streamStartedAt ??= $this->clock->now();
+            $elapsed = (int) $streamStartedAt->diffInMilliseconds($this->clock->now());
+
+            if (isset($sentSteps[$elapsed])) {
+                return;
+            }
+            $sentSteps[$elapsed] = true;
+
+            if ($elapsed === 100 || $elapsed === 200 || $elapsed === 400 || $elapsed === 700) {
+                $pushStream(sprintf('%04d-chunk', $elapsed), [
+                    'jsonrpc' => '2.0',
+                    'method' => 'session/update',
+                    'params' => [
+                        'sessionId' => 'sess-fake-1',
+                        'update' => [
+                            'sessionUpdate' => 'agent_message_chunk',
+                            'content' => ['type' => 'text', 'text' => "c{$elapsed}|"],
+                        ],
+                    ],
+                ]);
+            } elseif ($elapsed === 4000) {
+                $pushStream('4000-finish', ['finish' => true]);
+            }
+        };
+
+        Http::fake([
+            'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+                ->push([
+                    'heartbeat_interval' => 15,
+                    'jobs' => [
+                        ['id' => 503, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 103], 'status' => 'pending'],
+                    ],
+                ], 200)
+                ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+            'https://keystone.test/api/companion/jobs/503/claim' => Http::response([
+                'job' => ['id' => 503, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 103], 'status' => 'claimed'],
+            ], 200),
+            'https://keystone.test/api/companion/asks/103' => Http::response([
+                'ask' => [
+                    'id' => 103,
+                    'ai_conversation_id' => 12,
+                    'project_id' => 7,
+                    'status' => 'pending',
+                    'project_context' => 'Context',
+                    'history' => [],
+                    'question' => 'Stream cadence check',
+                ],
+            ], 200),
+            'https://keystone.test/api/companion/asks/103/chunks' => function (Request $request) use (&$chunkTimes) {
+                $chunkTimes[] = $this->clock->now();
+
+                return Http::response([
+                    'appended' => count($request['chunks']),
+                    'last_sequence' => $request['chunks'][array_key_last($request['chunks'])]['sequence'],
+                    'message_status' => 'pending',
+                    'cancel_requested' => false,
+                ], 201);
+            },
+            'https://keystone.test/api/companion/asks/103/permissions/decisions' => function () use (&$decisionTimes) {
+                $decisionTimes[] = $this->clock->now();
+
+                return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+            },
+            'https://keystone.test/api/companion/asks/103/finish' => Http::response([
+                'message' => ['id' => 103, 'status' => 'completed'],
+            ], 200),
+        ]);
+
+        $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+        expect($streamStartedAt)->not->toBeNull();
+        $chunkOffsets = array_map(
+            fn (CarbonImmutable $t): int => (int) $streamStartedAt->diffInMilliseconds($t),
+            $chunkTimes,
+        );
+
+        expect($chunkOffsets)->toBe([100, 400, 700]);
+        expect(count($decisionTimes))->toBeGreaterThanOrEqual(2);
+        for ($i = 1; $i < count($decisionTimes); $i++) {
+            expect((int) $decisionTimes[$i - 1]->diffInMilliseconds($decisionTimes[$i]))->toBe(2000);
+        }
+    } finally {
+        removeTempTestDir($streamDir);
+    }
+});

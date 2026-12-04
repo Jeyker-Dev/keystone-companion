@@ -31,6 +31,8 @@ class RunCommand extends Command
 
     public const int PERMISSION_DECISION_POLL_INTERVAL_MILLISECONDS = 500;
 
+    public const int ASK_CHUNK_FLUSH_INTERVAL_MILLISECONDS = 300;
+
     public const int ACTIVE_PUMP_INTERVAL_MILLISECONDS = 100;
 
     private const int BASE_BACKOFF_SECONDS = 5;
@@ -85,6 +87,7 @@ class RunCommand extends Command
         $nextJobsPollAt = $clock->now()->addSeconds($jobsPollInterval);
         $nextRunPollAt = $clock->now();
         $nextAskPollAt = $clock->now();
+        $nextAskChunkFlushAt = $clock->now();
 
         $this->info("Keystone Companion v{$version} connected to {$config->server}. Press Ctrl+C to stop.");
 
@@ -138,7 +141,7 @@ class RunCommand extends Command
 
                 if ($activeAsk instanceof ActiveAgentAsk) {
                     try {
-                        $activeAsk = $this->tickActiveAsk($activeAsk, $config, $now, $nextAskPollAt, $clock, $warmAskSession);
+                        $activeAsk = $this->tickActiveAsk($activeAsk, $config, $now, $nextAskPollAt, $nextAskChunkFlushAt, $clock, $warmAskSession);
                     } catch (UnauthorizedDeviceException $exception) {
                         $activeRun?->cancelGracefully();
                         $activeAsk->cancelGracefully();
@@ -194,6 +197,7 @@ class RunCommand extends Command
                             warmAskSession: $warmAskSession,
                             nextRunPollAt: $nextRunPollAt,
                             nextAskPollAt: $nextAskPollAt,
+                            nextAskChunkFlushAt: $nextAskChunkFlushAt,
                         );
                     } catch (UnauthorizedDeviceException $exception) {
                         $activeRun?->cancelGracefully();
@@ -238,6 +242,7 @@ class RunCommand extends Command
                             warmAskSession: $warmAskSession,
                             nextRunPollAt: $nextRunPollAt,
                             nextAskPollAt: $nextAskPollAt,
+                            nextAskChunkFlushAt: $nextAskChunkFlushAt,
                         );
                     } catch (UnauthorizedDeviceException $exception) {
                         $this->error($exception->getMessage());
@@ -298,6 +303,7 @@ class RunCommand extends Command
         ?WarmAskSession &$warmAskSession,
         CarbonImmutable &$nextRunPollAt,
         CarbonImmutable &$nextAskPollAt,
+        CarbonImmutable &$nextAskChunkFlushAt,
     ): void {
         foreach ($jobs as $pendingJob) {
             if ($this->shouldStop) {
@@ -325,6 +331,7 @@ class RunCommand extends Command
                 $activeAsk = $this->startAskAgentJob($client, $askAgentStarter, $config, $pendingJob, $warmAskSession);
                 if ($activeAsk !== null) {
                     $nextAskPollAt = $clock->now();
+                    $nextAskChunkFlushAt = $clock->now();
                 }
 
                 continue;
@@ -389,14 +396,19 @@ class RunCommand extends Command
         CompanionConfigData $config,
         CarbonImmutable $now,
         CarbonImmutable &$nextAskPollAt,
+        CarbonImmutable &$nextAskChunkFlushAt,
         Clock $clock,
         ?WarmAskSession &$warmAskSession,
     ): ?ActiveAgentAsk {
         $activeAsk->pump($config->server, $config->token);
         $nextAskPollAt = $this->clampPendingPermissionPollAt($nextAskPollAt, $clock, $activeAsk->hasPendingPermissions());
 
-        if ($now->gte($nextAskPollAt)) {
+        if ($activeAsk->hasQueuedChunks() && $now->gte($nextAskChunkFlushAt)) {
             $activeAsk->flushChunks($config->server, $config->token);
+            $nextAskChunkFlushAt = $clock->now()->addMilliseconds(self::ASK_CHUNK_FLUSH_INTERVAL_MILLISECONDS);
+        }
+
+        if ($now->gte($nextAskPollAt)) {
             $activeAsk->pollDecisionsAndTimeouts($config->server, $config->token);
             $nextAskPollAt = $this->nextActivePollAt($clock, $activeAsk->hasPendingPermissions());
         }
