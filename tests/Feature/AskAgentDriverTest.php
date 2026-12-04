@@ -1483,3 +1483,411 @@ it('keeps the 2 s decision poll interval on active asks when no permission is pe
         expect((int) $decisionPollTimes[$i - 1]->diffInMilliseconds($decisionPollTimes[$i]))->toBe(2000);
     }
 });
+
+it('flushes queued ask chunks every 300 ms while streaming, skips empty ticks, keeps 2 s decision polling, and final-flushes trailing chunks before finish', function (): void {
+    $streamDir = createTempTestDir('keystone-companion-ask-stream');
+
+    try {
+        ($this->installAgy)('ask_stream', ['FAKE_ACP_STREAM_DIR' => $streamDir]);
+
+        $pushStream = static function (string $filename, array $payload) use ($streamDir): void {
+            $tmp = $streamDir.'/'.$filename.'.tmp';
+            $target = $streamDir.'/'.$filename.'.json';
+            file_put_contents($tmp, json_encode($payload, JSON_THROW_ON_ERROR));
+            rename($tmp, $target);
+
+            $deadline = microtime(true) + 0.5;
+            while (is_file($target) && microtime(true) < $deadline) {
+                usleep(2_000);
+            }
+            usleep(2_000);
+        };
+
+        $chunkMessage = static fn (string $text): array => [
+            'jsonrpc' => '2.0',
+            'method' => 'session/update',
+            'params' => [
+                'sessionId' => 'sess-fake-1',
+                'update' => [
+                    'sessionUpdate' => 'agent_message_chunk',
+                    'content' => ['type' => 'text', 'text' => $text],
+                ],
+            ],
+        ];
+
+        $pumpIntervals = [];
+        $streamStartedAt = null;
+        $sentSteps = [];
+        $chunkEvents = [];
+        $decisionPollTimes = [];
+        $finishAt = null;
+
+        $this->sleepMillisecondsCallback = function (int $milliseconds) use (
+            &$pumpIntervals,
+            &$streamStartedAt,
+            &$sentSteps,
+            $streamDir,
+            $pushStream,
+            $chunkMessage,
+        ): void {
+            $pumpIntervals[] = $milliseconds;
+            $this->clock->advanceMilliseconds($milliseconds);
+
+            if (! is_file($streamDir.'/prompted.flag')) {
+                usleep(10_000);
+
+                return;
+            }
+
+            $streamStartedAt ??= $this->clock->now();
+            $elapsed = (int) $streamStartedAt->diffInMilliseconds($this->clock->now());
+
+            if (isset($sentSteps[$elapsed])) {
+                return;
+            }
+            $sentSteps[$elapsed] = true;
+
+            $chunksByElapsed = [
+                100 => 'A',
+                200 => 'B',
+                300 => 'C',
+                400 => 'D',
+                500 => 'E',
+                600 => 'F',
+                700 => 'G',
+                // 800..3800 ms: intentionally empty queue gap (3100 ms), spanning two 2 s decision polls
+                3900 => 'H',
+            ];
+
+            if (isset($chunksByElapsed[$elapsed])) {
+                $pushStream(sprintf('%04d-chunk', $elapsed), $chunkMessage($chunksByElapsed[$elapsed]));
+            }
+
+            if ($elapsed === 4000) {
+                $pushStream('4000-1-chunk', $chunkMessage('I'));
+                $pushStream('4000-2-finish', ['finish' => true]);
+            }
+        };
+
+        Http::fake([
+            'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+                ->push([
+                    'heartbeat_interval' => 15,
+                    'jobs' => [
+                        ['id' => 318, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 101], 'status' => 'pending'],
+                    ],
+                ], 200)
+                ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+            'https://keystone.test/api/companion/jobs/318/claim' => Http::response([
+                'job' => ['id' => 318, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 101], 'status' => 'claimed'],
+            ], 200),
+            'https://keystone.test/api/companion/asks/101' => Http::response([
+                'ask' => [
+                    'id' => 101,
+                    'ai_conversation_id' => 12,
+                    'project_id' => 7,
+                    'status' => 'pending',
+                    'project_context' => 'Context',
+                    'history' => [],
+                    'question' => 'Stream chunks every 300 ms?',
+                ],
+            ], 200),
+            'https://keystone.test/api/companion/asks/101/chunks' => function (Request $request) use (&$chunkEvents) {
+                $chunkEvents[] = [
+                    'at' => $this->clock->now(),
+                    'chunks' => $request['chunks'],
+                ];
+
+                return Http::response([
+                    'appended' => count($request['chunks']),
+                    'last_sequence' => $request['chunks'][array_key_last($request['chunks'])]['sequence'],
+                    'message_status' => 'pending',
+                    'cancel_requested' => false,
+                ], 201);
+            },
+            'https://keystone.test/api/companion/asks/101/permissions/decisions' => function () use (&$decisionPollTimes) {
+                $decisionPollTimes[] = $this->clock->now();
+
+                return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+            },
+            'https://keystone.test/api/companion/asks/101/finish' => function () use (&$finishAt) {
+                $finishAt = $this->clock->now();
+
+                return Http::response([
+                    'message' => ['id' => 101, 'status' => 'completed'],
+                ], 200);
+            },
+        ]);
+
+        $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+        expect($pumpIntervals)->not->toBeEmpty()
+            ->and(array_values(array_unique($pumpIntervals)))->toBe([100])
+            ->and($streamStartedAt)->not->toBeNull()
+            ->and($finishAt)->not->toBeNull();
+
+        $offsets = array_map(
+            fn (array $event): int => (int) $streamStartedAt->diffInMilliseconds($event['at']),
+            $chunkEvents,
+        );
+
+        // +100ms initial flush, then +400ms (+300), +700ms (+300), empty gap 800..3800ms (0 requests), +3900ms resume, +4000ms final flush before finish.
+        expect($offsets)->toBe([100, 400, 700, 3900, 4000])
+            ->and(array_column($chunkEvents[0]['chunks'], 'text'))->toBe(['A'])
+            ->and(array_column($chunkEvents[1]['chunks'], 'text'))->toBe(['B', 'C', 'D'])
+            ->and(array_column($chunkEvents[2]['chunks'], 'text'))->toBe(['E', 'F', 'G'])
+            ->and(array_column($chunkEvents[3]['chunks'], 'text'))->toBe(['H'])
+            ->and(array_column($chunkEvents[4]['chunks'], 'text'))->toBe(['I']);
+
+        $allDelivered = array_merge(...array_column($chunkEvents, 'chunks'));
+        expect(array_column($allDelivered, 'sequence'))->toBe(range(1, 9))
+            ->and(implode('', array_column($allDelivered, 'text')))->toBe('ABCDEFGHI')
+            ->and($chunkEvents[4]['at']->lte($finishAt))->toBeTrue();
+
+        $recorded = collect(Http::recorded())->map(fn (array $pair): Request => $pair[0])->values();
+        $lastChunkIdx = $recorded->filter(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/101/chunks')->keys()->last();
+        $finishIdx = $recorded->search(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/101/finish');
+        expect($lastChunkIdx)->toBeLessThan($finishIdx);
+
+        // Decision polls stayed on the 2 s cadence throughout.
+        expect(count($decisionPollTimes))->toBeGreaterThanOrEqual(2);
+        for ($i = 1; $i < count($decisionPollTimes); $i++) {
+            expect((int) $decisionPollTimes[$i - 1]->diffInMilliseconds($decisionPollTimes[$i]))->toBe(2000);
+        }
+    } finally {
+        removeTempTestDir($streamDir);
+    }
+});
+
+it('keeps 500 ms pending permission polling separate from 300 ms ask chunk flushing and reverts to 2 s after decision', function (): void {
+    $streamDir = createTempTestDir('keystone-companion-ask-perm-stream');
+
+    try {
+        ($this->installAgy)('ask_stream', ['FAKE_ACP_STREAM_DIR' => $streamDir]);
+
+        $pushStream = static function (string $filename, array $payload) use ($streamDir): void {
+            $tmp = $streamDir.'/'.$filename.'.tmp';
+            $target = $streamDir.'/'.$filename.'.json';
+            file_put_contents($tmp, json_encode($payload, JSON_THROW_ON_ERROR));
+            rename($tmp, $target);
+
+            $deadline = microtime(true) + 0.5;
+            while (is_file($target) && microtime(true) < $deadline) {
+                usleep(2_000);
+            }
+            usleep(2_000);
+        };
+
+        $chunkMessage = static fn (string $text): array => [
+            'jsonrpc' => '2.0',
+            'method' => 'session/update',
+            'params' => [
+                'sessionId' => 'sess-fake-1',
+                'update' => [
+                    'sessionUpdate' => 'agent_message_chunk',
+                    'content' => ['type' => 'text', 'text' => $text],
+                ],
+            ],
+        ];
+
+        $streamStartedAt = null;
+        $sentSteps = [];
+        $permissionPostedAt = null;
+        $decidedAt = null;
+        $pendingPollsBeforeDecision = 0;
+        $decisionPollTimes = [];
+        $chunkEvents = [];
+        $postDecisionStartedAt = null;
+
+        $this->sleepMillisecondsCallback = function (int $milliseconds) use (
+            &$streamStartedAt,
+            &$sentSteps,
+            &$decidedAt,
+            &$postDecisionStartedAt,
+            $streamDir,
+            $pushStream,
+            $chunkMessage,
+        ): void {
+            $this->clock->advanceMilliseconds($milliseconds);
+
+            if (! is_file($streamDir.'/prompted.flag')) {
+                usleep(10_000);
+
+                return;
+            }
+
+            $streamStartedAt ??= $this->clock->now();
+            $elapsed = (int) $streamStartedAt->diffInMilliseconds($this->clock->now());
+
+            if ($elapsed === 100 && ! isset($sentSteps['perm'])) {
+                $sentSteps['perm'] = true;
+                $pushStream('0100-perm', [
+                    'jsonrpc' => '2.0',
+                    'id' => 'stream-perm-1',
+                    'method' => 'session/request_permission',
+                    'params' => [
+                        'sessionId' => 'sess-fake-1',
+                        'toolCall' => [
+                            'toolCallId' => 'tc-stream-1',
+                            'title' => 'Run tests',
+                            'kind' => 'execute',
+                        ],
+                        'options' => [
+                            ['optionId' => 'allow-cmd', 'name' => 'Allow once', 'kind' => 'allow_once'],
+                            ['optionId' => 'reject-plan', 'name' => 'Reject', 'kind' => 'reject_once'],
+                        ],
+                    ],
+                ]);
+
+                return;
+            }
+
+            if ($decidedAt === null) {
+                usleep(10_000);
+
+                return;
+            }
+
+            $postDecisionStartedAt ??= $this->clock->now();
+            $postElapsed = (int) $postDecisionStartedAt->diffInMilliseconds($this->clock->now());
+
+            if (isset($sentSteps['post_'.$postElapsed])) {
+                return;
+            }
+            $sentSteps['post_'.$postElapsed] = true;
+
+            if ($postElapsed === 0) {
+                $pushStream('1000-chunk', $chunkMessage('One '));
+            } elseif ($postElapsed === 100) {
+                $pushStream('1100-chunk', $chunkMessage('Two '));
+            } elseif ($postElapsed === 300) {
+                $pushStream('1300-chunk', $chunkMessage('Three '));
+            } elseif ($postElapsed === 600) {
+                $pushStream('1600-chunk', $chunkMessage('Four'));
+            } elseif ($postElapsed === 2200) {
+                $pushStream('3200-finish', ['finish' => true]);
+            }
+        };
+
+        Http::fake([
+            'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+                ->push([
+                    'heartbeat_interval' => 15,
+                    'jobs' => [
+                        ['id' => 319, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 102], 'status' => 'pending'],
+                    ],
+                ], 200)
+                ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+            'https://keystone.test/api/companion/jobs/319/claim' => Http::response([
+                'job' => ['id' => 319, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 102], 'status' => 'claimed'],
+            ], 200),
+            'https://keystone.test/api/companion/asks/102' => Http::response([
+                'ask' => [
+                    'id' => 102,
+                    'ai_conversation_id' => 12,
+                    'project_id' => 7,
+                    'status' => 'pending',
+                    'project_context' => 'Context',
+                    'history' => [],
+                    'question' => 'Permission then stream',
+                ],
+            ], 200),
+            'https://keystone.test/api/companion/asks/102/permissions' => function () use (&$permissionPostedAt) {
+                $permissionPostedAt = $this->clock->now();
+
+                return Http::response([
+                    'permission' => ['id' => 980, 'acp_request_id' => 'stream-perm-1', 'status' => 'pending'],
+                ], 201);
+            },
+            'https://keystone.test/api/companion/asks/102/permissions/decisions' => function () use (
+                &$permissionPostedAt,
+                &$decidedAt,
+                &$pendingPollsBeforeDecision,
+                &$decisionPollTimes,
+            ) {
+                $decisionPollTimes[] = $this->clock->now();
+
+                if ($permissionPostedAt === null) {
+                    return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+                }
+
+                if ($decidedAt === null) {
+                    $pendingPollsBeforeDecision++;
+
+                    if ($pendingPollsBeforeDecision < 3) {
+                        return Http::response(['cancel_requested' => false, 'decisions' => []], 200);
+                    }
+
+                    $decidedAt = $this->clock->now();
+                }
+
+                return Http::response([
+                    'cancel_requested' => false,
+                    'decisions' => [
+                        [
+                            'id' => 980,
+                            'acp_request_id' => 'stream-perm-1',
+                            'status' => 'allowed',
+                            'chosen_option_id' => 'allow-cmd',
+                        ],
+                    ],
+                ], 200);
+            },
+            'https://keystone.test/api/companion/asks/102/chunks' => function (Request $request) use (&$chunkEvents) {
+                $chunkEvents[] = [
+                    'at' => $this->clock->now(),
+                    'chunks' => $request['chunks'],
+                ];
+
+                return Http::response([
+                    'appended' => count($request['chunks']),
+                    'last_sequence' => $request['chunks'][array_key_last($request['chunks'])]['sequence'],
+                    'message_status' => 'pending',
+                    'cancel_requested' => false,
+                ], 201);
+            },
+            'https://keystone.test/api/companion/asks/102/finish' => Http::response([
+                'message' => ['id' => 102, 'status' => 'completed'],
+            ], 200),
+        ]);
+
+        $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+        expect($permissionPostedAt)->not->toBeNull()
+            ->and($decidedAt)->not->toBeNull()
+            ->and($postDecisionStartedAt)->not->toBeNull();
+
+        // While permission was pending and queue was empty, zero chunk requests were sent.
+        $chunksWhilePending = array_filter(
+            $chunkEvents,
+            fn (array $e): bool => $e['at']->lte($decidedAt),
+        );
+        expect($chunksWhilePending)->toBe([]);
+
+        // Pending permission polls were 500 ms apart; post-decision poll reverted to 2000 ms.
+        $pendingPolls = array_values(array_filter(
+            $decisionPollTimes,
+            fn (CarbonImmutable $t): bool => $t->gte($permissionPostedAt) && $t->lte($decidedAt),
+        ));
+        expect($pendingPolls)->toHaveCount(3);
+        for ($i = 1; $i < count($pendingPolls); $i++) {
+            expect((int) $pendingPolls[$i - 1]->diffInMilliseconds($pendingPolls[$i]))->toBe(500);
+        }
+
+        $postDecisionPolls = array_values(array_filter(
+            $decisionPollTimes,
+            fn (CarbonImmutable $t): bool => $t->gt($decidedAt),
+        ));
+        expect($postDecisionPolls)->not->toBeEmpty()
+            ->and((int) $decidedAt->diffInMilliseconds($postDecisionPolls[0]))->toBe(2000);
+
+        // Chunks after decision flushed every 300 ms (0, 300, 600 relative to stream resume).
+        $chunkOffsets = array_map(
+            fn (array $e): int => (int) $postDecisionStartedAt->diffInMilliseconds($e['at']),
+            $chunkEvents,
+        );
+        expect($chunkOffsets)->toBe([0, 300, 600]);
+    } finally {
+        removeTempTestDir($streamDir);
+    }
+});
