@@ -123,6 +123,7 @@ class ActiveAgentAsk
         ?string $initialPhase = null,
         ?string $initialModelId = null,
         ?string $defaultModelId = null,
+        private readonly string $requiredModeId = self::REQUIRED_MODE_ID,
     ) {
         $resolvedRepo = realpath($repoPath);
         $this->realRepoPath = $resolvedRepo !== false ? $resolvedRepo : $repoPath;
@@ -133,7 +134,7 @@ class ActiveAgentAsk
         $this->lifecycle = new AcpSessionLifecycle(
             acp: $acp,
             workingDirectory: $repoPath,
-            requiredModeId: self::REQUIRED_MODE_ID,
+            requiredModeId: $this->requiredModeId,
             prompt: $prompt,
             initialRequestId: $initialRequestId,
             requestedModelId: $requestedModelId,
@@ -392,7 +393,7 @@ class ActiveAgentAsk
             conversationId: $this->conversationId,
             projectId: $this->projectId,
             repoPath: $this->realRepoPath,
-            modeId: self::REQUIRED_MODE_ID,
+            modeId: $this->requiredModeId,
             acp: $this->acp,
             sessionId: $sessionId,
             defaultModelId: $this->lifecycle->defaultModelId(),

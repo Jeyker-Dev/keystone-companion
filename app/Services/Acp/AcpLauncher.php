@@ -31,24 +31,24 @@ class AcpLauncher
 
     public function findAllowlistedBinary(AgentKind $agentKind): ?string
     {
-        if ($agentKind !== AgentKind::Antigravity) {
-            return null;
-        }
-
-        return $this->agentDetector->findBinary($agentKind->toAgentCli());
+        return $this->agentDetector->findFirstExecutable($agentKind->acpBinaryNames());
     }
 
     /**
      * Spawn an ACP process and send the initial `initialize` JSON-RPC request.
      *
+     * @param  list<string>  $arguments
      * @return array{acp: AcpClient, initialRequestId: int}
      */
-    public function startAndInitialize(string $binaryPath, string $workingDirectory): array
-    {
+    public function startAndInitialize(
+        string $binaryPath,
+        string $workingDirectory,
+        array $arguments = ['acp', '--disable-telemetry'],
+    ): array {
         $acp = new AcpClient;
 
         try {
-            $acp->start($binaryPath, ['acp', '--disable-telemetry'], $workingDirectory);
+            $acp->start($binaryPath, $arguments, $workingDirectory);
             $initRequestId = $acp->sendRequest('initialize', [
                 'protocolVersion' => self::ACP_PROTOCOL_VERSION,
                 'clientCapabilities' => [

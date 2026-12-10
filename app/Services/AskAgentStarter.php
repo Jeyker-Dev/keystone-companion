@@ -69,13 +69,24 @@ class AskAgentStarter
             );
         }
 
-        $binaryPath = $this->launcher->findAllowlistedBinary(AgentKind::Antigravity);
+        $agentKind = AgentKind::tryFrom((string) ($job->payload['agent'] ?? AgentKind::Antigravity->value));
+        if ($agentKind === null) {
+            return $this->failPreLaunch(
+                $config,
+                $job->id,
+                $ask->id,
+                'This agent CLI is not supported by the companion.',
+                $pickupMs,
+            );
+        }
+
+        $binaryPath = $this->launcher->findAllowlistedBinary($agentKind);
         if ($binaryPath === null) {
             return $this->failPreLaunch(
                 $config,
                 $job->id,
                 $ask->id,
-                'Antigravity CLI binary was not found on PATH.',
+                $agentKind->missingBinaryMessage(),
                 $pickupMs,
             );
         }
@@ -87,7 +98,7 @@ class AskAgentStarter
             conversationId: $ask->conversationId,
             projectId: $ask->projectId,
             repoPath: $normalizedRepo,
-            modeId: ActiveAgentAsk::REQUIRED_MODE_ID,
+            modeId: $agentKind->requiredModeId(),
             previousAssistantMessageId: $ask->previousAssistantMessageId,
             now: $now,
             idleTimeoutSeconds: self::WARM_IDLE_TIMEOUT_SECONDS,
@@ -109,7 +120,7 @@ class AskAgentStarter
         $setupStartedAt = $this->clock->now();
 
         try {
-            $started = $this->launcher->startAndInitialize($binaryPath, $repoPath);
+            $started = $this->launcher->startAndInitialize($binaryPath, $repoPath, $agentKind->acpArguments());
         } catch (Throwable $exception) {
             return $this->failPreLaunch($config, $job->id, $ask->id, $exception->getMessage(), $pickupMs);
         }
@@ -125,6 +136,7 @@ class AskAgentStarter
             client: $this->client,
             clock: $this->clock,
             initialRequestId: $started['initialRequestId'],
+            requiredModeId: $agentKind->requiredModeId(),
             conversationId: $ask->conversationId,
             requestedModelId: $requestedModelId,
             pickupMs: $pickupMs,
@@ -185,6 +197,7 @@ class AskAgentStarter
             initialPhase: $initialPhase,
             initialModelId: $warmSession->currentModelId,
             defaultModelId: $warmSession->defaultModelId,
+            requiredModeId: $warmSession->modeId,
         );
     }
 

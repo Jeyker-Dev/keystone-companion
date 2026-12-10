@@ -41,9 +41,17 @@ class AgentDetector
 
     public function findBinary(AgentCli $cli): ?string
     {
+        return $this->findFirstExecutable($cli->candidateBinaries());
+    }
+
+    /**
+     * @param  list<string>  $binaryNames
+     */
+    public function findFirstExecutable(array $binaryNames): ?string
+    {
         $searchPath = $this->resolveSearchPath();
 
-        foreach ($cli->candidateBinaries() as $binaryName) {
+        foreach ($binaryNames as $binaryName) {
             $executablePath = $this->findExecutableInPath($binaryName, $searchPath);
 
             if ($executablePath !== null) {

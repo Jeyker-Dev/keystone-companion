@@ -1891,3 +1891,87 @@ it('keeps 500 ms pending permission polling separate from 300 ms ask chunk flush
         removeTempTestDir($streamDir);
     }
 });
+
+it('fails the ask before launching when a Claude Code ask has no claude-agent-acp adapter on PATH', function (): void {
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 311, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 91, 'agent' => 'claude-code'], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/311/claim' => Http::response([
+            'job' => ['id' => 311, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 91, 'agent' => 'claude-code'], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/91' => Http::response([
+            'ask' => [
+                'id' => 91,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Claude?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/91/finish' => Http::response([
+            'message' => ['id' => 91, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    expect(($this->readLog)())->toBe([]);
+
+    Http::assertSent(function (Request $request): bool {
+        return $request->url() === 'https://keystone.test/api/companion/asks/91/finish'
+            && $request['status'] === 'failed'
+            && str_contains((string) $request['failure_reason'], 'claude-agent-acp');
+    });
+});
+
+it('runs a Claude Code ask through claude-agent-acp in default mode without the agy arguments', function (): void {
+    ($this->installAgy)('ask_success', [], 'claude-agent-acp');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 312, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 92, 'agent' => 'claude-code'], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/312/claim' => Http::response([
+            'job' => ['id' => 312, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 92, 'agent' => 'claude-code'], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/92' => Http::response([
+            'ask' => [
+                'id' => 92,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Claude?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/92/chunks' => Http::response(['ok' => true], 200),
+        'https://keystone.test/api/companion/asks/92/permissions/decisions' => Http::response(['decisions' => []], 200),
+        'https://keystone.test/api/companion/asks/92/finish' => Http::response([
+            'message' => ['id' => 92, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $logEntries = ($this->readLog)();
+    $started = collect($logEntries)->firstWhere('event', 'started');
+    $received = collect($logEntries)->where('event', 'received')->pluck('message');
+    $setMode = $received->first(fn (array $m): bool => ($m['method'] ?? null) === 'session/set_mode');
+
+    expect($started['argv'])->toBe([])
+        ->and($setMode['params']['modeId'] ?? null)->toBe('default');
+});
