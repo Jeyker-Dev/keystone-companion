@@ -142,7 +142,7 @@ it('learns antigravity models in a temp dir at daemon start without blocking hea
 
     // First heartbeat is never blocked waiting on model discovery.
     expect($heartbeats[0]['agents'])->toBe([
-        ['name' => AgentCli::Antigravity->value, 'version' => '1.5.20'],
+        ['name' => AgentCli::Antigravity->value, 'version' => '1.5.20', 'capabilities' => ['ask']],
     ]);
 
     // Second heartbeat includes the learned models and current_model_id.
@@ -155,6 +155,7 @@ it('learns antigravity models in a temp dir at daemon start without blocking hea
                 ['id' => 'gemini-4-neon-low', 'name' => 'Gemini 4 Neon (Low)'],
             ],
             'current_model_id' => 'gemini-4-neon-high',
+            'capabilities' => ['ask'],
         ],
     ]);
 
@@ -241,6 +242,7 @@ it('omits models and never blocks heartbeats when the throwaway probe fails or h
         expect($agent)->toBe([
             'name' => AgentCli::Antigravity->value,
             'version' => '1.5.20',
+            'capabilities' => ['ask'],
         ])
             ->and(array_key_exists('models', $agent))->toBeFalse()
             ->and(array_key_exists('current_model_id', $agent))->toBeFalse();

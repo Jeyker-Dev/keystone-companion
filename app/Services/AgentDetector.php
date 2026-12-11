@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Data\DetectedAgentData;
 use App\Enums\AgentCli;
+use App\Enums\AgentKind;
 use Symfony\Component\Process\Exception\ProcessFailedException;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
@@ -32,11 +33,25 @@ class AgentDetector
             $version = $this->detectCliVersion($cli, $searchPath);
 
             if ($version !== null) {
-                $detected[] = new DetectedAgentData($cli, $version);
+                $detected[] = new DetectedAgentData($cli, $version, capabilities: $this->askCapabilitiesFor($cli));
             }
         }
 
         return $detected;
+    }
+
+    /**
+     * @return list<string>|null
+     */
+    private function askCapabilitiesFor(AgentCli $cli): ?array
+    {
+        foreach (AgentKind::cases() as $agentKind) {
+            if ($agentKind->toAgentCli() === $cli && $this->findFirstExecutable($agentKind->acpBinaryNames()) !== null) {
+                return ['ask'];
+            }
+        }
+
+        return null;
     }
 
     public function findBinary(AgentCli $cli): ?string

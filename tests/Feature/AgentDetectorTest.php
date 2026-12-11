@@ -33,7 +33,7 @@ it('detects allowlisted agent CLIs from PATH, parses versions, and skips missing
     expect($payload)->toBe([
         ['name' => AgentCli::ClaudeCode->value, 'version' => '2.1.15'],
         ['name' => AgentCli::Codex->value, 'version' => '0.9.4'],
-        ['name' => AgentCli::Antigravity->value, 'version' => '2.0.1'],
+        ['name' => AgentCli::Antigravity->value, 'version' => '2.0.1', 'capabilities' => ['ask']],
     ]);
 });
 
@@ -41,4 +41,23 @@ it('returns an empty list silently when no allowlisted binaries are present', fu
     $detector = new AgentDetector($this->fakeBinDir);
 
     expect($detector->detect())->toBe([]);
+});
+
+it('declares the ask capability only for CLIs whose ACP adapter is installed', function (): void {
+    createFakeBinary($this->fakeBinDir, 'claude', '2.1.15 (Claude Code)');
+
+    $payloadFor = fn (): array => array_map(
+        static fn ($agent): array => $agent->toPayload(),
+        (new AgentDetector($this->fakeBinDir))->detect(),
+    );
+
+    expect($payloadFor())->toBe([
+        ['name' => AgentCli::ClaudeCode->value, 'version' => '2.1.15'],
+    ]);
+
+    createFakeBinary($this->fakeBinDir, 'claude-agent-acp', '0.116.1-preview.3');
+
+    expect($payloadFor())->toBe([
+        ['name' => AgentCli::ClaudeCode->value, 'version' => '2.1.15', 'capabilities' => ['ask']],
+    ]);
 });
