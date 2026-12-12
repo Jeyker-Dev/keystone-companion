@@ -45,6 +45,9 @@ class AskAgentStarter
         $requestedModelId = is_string($job->payload['model_id'] ?? null) && trim($job->payload['model_id']) !== ''
             ? trim($job->payload['model_id'])
             : null;
+        $requestedEffortId = is_string($job->payload['effort_id'] ?? null) && trim($job->payload['effort_id']) !== ''
+            ? trim($job->payload['effort_id'])
+            : null;
 
         try {
             $ask = $this->client->getAsk($config->server, $config->token, (int) $messageId);
@@ -102,11 +105,20 @@ class AskAgentStarter
             previousAssistantMessageId: $ask->previousAssistantMessageId,
             now: $now,
             idleTimeoutSeconds: self::WARM_IDLE_TIMEOUT_SECONDS,
-        )) {
+        ) && $this->effortMatchesWarm($agentKind, $requestedEffortId, $warmSession)) {
             $reused = $warmSession;
             $warmSession = null;
 
-            $warmActiveAsk = $this->tryStartWarm($ask, $job->id, $repoPath, $reused, $requestedModelId, $pickupMs);
+            $warmActiveAsk = $this->tryStartWarm(
+                $ask,
+                $job->id,
+                $repoPath,
+                $reused,
+                $agentKind,
+                $requestedModelId,
+                $requestedEffortId,
+                $pickupMs,
+            );
             if ($warmActiveAsk !== null) {
                 return $warmActiveAsk;
             }
@@ -137,6 +149,8 @@ class AskAgentStarter
             clock: $this->clock,
             initialRequestId: $started['initialRequestId'],
             requiredModeId: $agentKind->requiredModeId(),
+            agentKind: $agentKind,
+            requestedEffortId: $requestedEffortId,
             conversationId: $ask->conversationId,
             requestedModelId: $requestedModelId,
             pickupMs: $pickupMs,
@@ -144,12 +158,23 @@ class AskAgentStarter
         );
     }
 
+    private function effortMatchesWarm(AgentKind $agentKind, ?string $requestedEffortId, WarmAskSession $warmSession): bool
+    {
+        if (! $agentKind->supportsEffort() || $requestedEffortId === null) {
+            return true;
+        }
+
+        return $requestedEffortId === $warmSession->currentEffortId;
+    }
+
     private function tryStartWarm(
         CompanionAskDetailData $ask,
         int $jobId,
         string $repoPath,
         WarmAskSession $warmSession,
+        AgentKind $agentKind,
         ?string $requestedModelId,
+        ?string $requestedEffortId,
         ?int $pickupMs,
     ): ?ActiveAgentAsk {
         $setupStartedAt = $this->clock->now();
@@ -158,10 +183,8 @@ class AskAgentStarter
 
         try {
             if ($targetModelId !== null) {
-                $initialRequestId = $warmSession->acp->sendRequest('session/set_model', [
-                    'sessionId' => $warmSession->sessionId,
-                    'modelId' => $targetModelId,
-                ]);
+                $request = $agentKind->selectionRequest($warmSession->sessionId, 'model', $targetModelId);
+                $initialRequestId = $warmSession->acp->sendRequest($request['method'], $request['params']);
                 $initialPhase = AcpSessionLifecycle::PHASE_SETTING_MODEL;
             } else {
                 $initialRequestId = $warmSession->acp->sendRequest('session/prompt', [
@@ -197,6 +220,9 @@ class AskAgentStarter
             initialPhase: $initialPhase,
             initialModelId: $warmSession->currentModelId,
             defaultModelId: $warmSession->defaultModelId,
+            agentKind: $agentKind,
+            requestedEffortId: $requestedEffortId,
+            initialEffortId: $warmSession->currentEffortId,
             requiredModeId: $warmSession->modeId,
         );
     }

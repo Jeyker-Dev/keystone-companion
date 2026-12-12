@@ -19,12 +19,21 @@ class AgentModelDiscovery
 
     public const int MAX_MODELS = 50;
 
-    private ?CarbonImmutable $lastAttemptAt = null;
+    /** @var list<AgentKind> */
+    private const array PROBE_KINDS = [AgentKind::Antigravity, AgentKind::ClaudeCode];
 
-    /** @var list<array{id: string, name: string}>|null */
-    private ?array $cachedModels = null;
+    /** @var array<string, CarbonImmutable> */
+    private array $lastAttemptAtByKind = [];
 
-    private ?string $cachedCurrentModelId = null;
+    /**
+     * @var array<string, array{
+     *     models: list<array{id: string, name: string}>|null,
+     *     currentModelId: string|null,
+     *     efforts: list<array{id: string, name: string}>|null,
+     *     currentEffortId: string|null,
+     * }>
+     */
+    private array $learnedByCli = [];
 
     private ?AcpClient $probeAcp = null;
 
@@ -36,6 +45,8 @@ class AgentModelDiscovery
 
     private ?CarbonImmutable $probeStartedAt = null;
 
+    private ?AgentKind $probeKind = null;
+
     public function __construct(
         private readonly AcpLauncher $launcher,
         private readonly Clock $clock,
@@ -46,51 +57,29 @@ class AgentModelDiscovery
      */
     public function maybeStartProbe(array $detectedAgents): void
     {
-        $hasAntigravity = false;
-
-        foreach ($detectedAgents as $agent) {
-            if ($agent->cli === AgentCli::Antigravity) {
-                $hasAntigravity = true;
-                break;
-            }
-        }
-
-        if (! $hasAntigravity || $this->probeAcp !== null) {
+        if ($this->probeAcp !== null) {
             return;
         }
 
         $now = $this->clock->now();
 
-        if ($this->lastAttemptAt !== null && $this->lastAttemptAt->addSeconds(self::REFRESH_INTERVAL_SECONDS)->gt($now)) {
-            return;
+        foreach (self::PROBE_KINDS as $kind) {
+            if (! $this->isDetected($kind->toAgentCli(), $detectedAgents)) {
+                continue;
+            }
+
+            $lastAttemptAt = $this->lastAttemptAtByKind[$kind->value] ?? null;
+
+            if ($lastAttemptAt !== null && $lastAttemptAt->addSeconds(self::REFRESH_INTERVAL_SECONDS)->gt($now)) {
+                continue;
+            }
+
+            $this->lastAttemptAtByKind[$kind->value] = $now;
+
+            if ($this->startProbeFor($kind, $now)) {
+                return;
+            }
         }
-
-        $this->lastAttemptAt = $now;
-        $binaryPath = $this->launcher->findAllowlistedBinary(AgentKind::Antigravity);
-
-        if ($binaryPath === null) {
-            return;
-        }
-
-        $tempDir = sys_get_temp_dir().DIRECTORY_SEPARATOR.'keystone-model-probe-'.bin2hex(random_bytes(6));
-
-        if (! @mkdir($tempDir, 0700, true) && ! is_dir($tempDir)) {
-            return;
-        }
-
-        try {
-            $started = $this->launcher->startAndInitialize($binaryPath, $tempDir);
-        } catch (Throwable) {
-            @rmdir($tempDir);
-
-            return;
-        }
-
-        $this->probeAcp = $started['acp'];
-        $this->probeTempDir = $tempDir;
-        $this->pendingRequestId = $started['initialRequestId'];
-        $this->probePhase = 'initializing';
-        $this->probeStartedAt = $now;
     }
 
     public function isProbing(): bool
@@ -142,8 +131,8 @@ class AgentModelDiscovery
                 return;
             }
 
-            if ($this->probePhase === 'creating_session') {
-                $this->extractModelsFromSessionResult($result);
+            if ($this->probePhase === 'creating_session' && $this->probeKind !== null) {
+                $this->extractFromSessionResult($this->probeKind, $result);
                 $this->stopProbe();
 
                 return;
@@ -168,6 +157,7 @@ class AgentModelDiscovery
         $this->pendingRequestId = null;
         $this->probePhase = 'idle';
         $this->probeStartedAt = null;
+        $this->probeKind = null;
     }
 
     /**
@@ -176,52 +166,180 @@ class AgentModelDiscovery
      */
     public function enrichDetectedAgents(array $agents): array
     {
-        if ($this->cachedModels === null) {
-            return $agents;
+        return array_map(function (DetectedAgentData $agent): DetectedAgentData {
+            $learned = $this->learnedByCli[$agent->cli->value] ?? null;
+
+            if ($learned === null) {
+                return $agent;
+            }
+
+            $enriched = $agent;
+
+            if ($learned['models'] !== null) {
+                $enriched = $enriched->withModels($learned['models'], $learned['currentModelId']);
+            }
+
+            if ($learned['efforts'] !== null) {
+                $enriched = $enriched->withEfforts($learned['efforts'], $learned['currentEffortId']);
+            }
+
+            return $enriched;
+        }, $agents);
+    }
+
+    /**
+     * @param  list<DetectedAgentData>  $detectedAgents
+     */
+    private function isDetected(AgentCli $cli, array $detectedAgents): bool
+    {
+        foreach ($detectedAgents as $agent) {
+            if ($agent->cli === $cli) {
+                return true;
+            }
         }
 
-        return array_map(
-            fn (DetectedAgentData $agent): DetectedAgentData => $agent->cli === AgentCli::Antigravity
-                ? $agent->withModels($this->cachedModels, $this->cachedCurrentModelId)
-                : $agent,
-            $agents,
-        );
+        return false;
+    }
+
+    private function startProbeFor(AgentKind $kind, CarbonImmutable $now): bool
+    {
+        $binaryPath = $this->launcher->findAllowlistedBinary($kind);
+
+        if ($binaryPath === null) {
+            return false;
+        }
+
+        $tempDir = sys_get_temp_dir().DIRECTORY_SEPARATOR.'keystone-model-probe-'.bin2hex(random_bytes(6));
+
+        if (! @mkdir($tempDir, 0700, true) && ! is_dir($tempDir)) {
+            return false;
+        }
+
+        try {
+            $started = $this->launcher->startAndInitialize($binaryPath, $tempDir, $kind->acpArguments());
+        } catch (Throwable) {
+            @rmdir($tempDir);
+
+            return false;
+        }
+
+        $this->probeAcp = $started['acp'];
+        $this->probeTempDir = $tempDir;
+        $this->pendingRequestId = $started['initialRequestId'];
+        $this->probePhase = 'initializing';
+        $this->probeStartedAt = $now;
+        $this->probeKind = $kind;
+
+        return true;
     }
 
     /**
      * @param  array<string, mixed>  $result
      */
-    private function extractModelsFromSessionResult(array $result): void
+    private function extractFromSessionResult(AgentKind $kind, array $result): void
     {
-        $modelsBlock = $result['models'] ?? null;
+        $legacy = $this->parseLegacyModels($result['models'] ?? null);
+        $options = $this->parseConfigOptions($result['configOptions'] ?? null);
 
-        if (! is_array($modelsBlock)) {
+        $models = $legacy['models'] ?? $options['models'];
+        $currentModelId = $legacy['models'] !== null ? $legacy['currentModelId'] : $options['currentModelId'];
+
+        if ($models === null && $options['efforts'] === null) {
             return;
         }
 
-        $rawAvailable = $modelsBlock['availableModels'] ?? null;
+        $this->learnedByCli[$kind->toAgentCli()->value] = [
+            'models' => $models,
+            'currentModelId' => $currentModelId,
+            'efforts' => $options['efforts'],
+            'currentEffortId' => $options['currentEffortId'],
+        ];
+    }
 
-        if (! is_array($rawAvailable)) {
-            return;
+    /**
+     * @return array{models: list<array{id: string, name: string}>|null, currentModelId: string|null}
+     */
+    private function parseLegacyModels(mixed $modelsBlock): array
+    {
+        $empty = ['models' => null, 'currentModelId' => null];
+
+        if (! is_array($modelsBlock) || ! is_array($modelsBlock['availableModels'] ?? null)) {
+            return $empty;
         }
 
-        $parsed = [];
-        $seenIds = [];
+        $choices = [];
 
-        foreach ($rawAvailable as $entry) {
+        foreach ($modelsBlock['availableModels'] as $entry) {
             if (! is_array($entry)) {
                 continue;
             }
 
-            $rawId = $entry['modelId'] ?? $entry['id'] ?? null;
-            $rawName = $entry['name'] ?? null;
+            $choices[] = ['value' => $entry['modelId'] ?? $entry['id'] ?? null, 'name' => $entry['name'] ?? null];
+        }
 
-            if (! is_string($rawId) || ! is_string($rawName)) {
+        $models = $this->normalizeChoices($choices);
+
+        if ($models === null) {
+            return $empty;
+        }
+
+        return ['models' => $models, 'currentModelId' => $this->validCurrent($modelsBlock['currentModelId'] ?? null, $models)];
+    }
+
+    /**
+     * @return array{models: list<array{id: string, name: string}>|null, currentModelId: string|null, efforts: list<array{id: string, name: string}>|null, currentEffortId: string|null}
+     */
+    private function parseConfigOptions(mixed $configOptions): array
+    {
+        $parsed = ['models' => null, 'currentModelId' => null, 'efforts' => null, 'currentEffortId' => null];
+
+        if (! is_array($configOptions)) {
+            return $parsed;
+        }
+
+        foreach ($configOptions as $option) {
+            if (! is_array($option) || ! is_array($option['options'] ?? null)) {
                 continue;
             }
 
-            $id = trim($rawId);
-            $name = trim($rawName);
+            $choices = array_map(
+                static fn (mixed $choice): array => is_array($choice)
+                    ? ['value' => $choice['value'] ?? null, 'name' => $choice['name'] ?? null]
+                    : ['value' => null, 'name' => null],
+                $option['options'],
+            );
+            $normalized = $this->normalizeChoices($choices);
+
+            if ($normalized === null) {
+                continue;
+            }
+
+            if (($option['id'] ?? null) === 'model') {
+                $parsed['models'] = $normalized;
+                $parsed['currentModelId'] = $this->validCurrent($option['currentValue'] ?? null, $normalized);
+            }
+
+            if (($option['id'] ?? null) === 'effort') {
+                $parsed['efforts'] = $normalized;
+                $parsed['currentEffortId'] = $this->validCurrent($option['currentValue'] ?? null, $normalized);
+            }
+        }
+
+        return $parsed;
+    }
+
+    /**
+     * @param  list<array{value: mixed, name: mixed}>  $choices
+     * @return list<array{id: string, name: string}>|null
+     */
+    private function normalizeChoices(array $choices): ?array
+    {
+        $parsed = [];
+        $seenIds = [];
+
+        foreach ($choices as $choice) {
+            $id = is_string($choice['value']) ? trim($choice['value']) : '';
+            $name = is_string($choice['name']) ? trim($choice['name']) : '';
 
             if ($id === '' || $name === '' || isset($seenIds[$id])) {
                 continue;
@@ -235,14 +353,26 @@ class AgentModelDiscovery
             }
         }
 
-        if ($parsed === []) {
-            return;
+        return $parsed === [] ? null : $parsed;
+    }
+
+    /**
+     * @param  list<array{id: string, name: string}>  $choices
+     */
+    private function validCurrent(mixed $current, array $choices): ?string
+    {
+        if (! is_string($current)) {
+            return null;
         }
 
-        $rawCurrent = $modelsBlock['currentModelId'] ?? null;
-        $currentId = is_string($rawCurrent) && trim($rawCurrent) !== '' ? trim($rawCurrent) : null;
+        $trimmed = trim($current);
 
-        $this->cachedModels = $parsed;
-        $this->cachedCurrentModelId = ($currentId !== null && isset($seenIds[$currentId])) ? $currentId : null;
+        foreach ($choices as $choice) {
+            if ($choice['id'] === $trimmed) {
+                return $trimmed;
+            }
+        }
+
+        return null;
     }
 }

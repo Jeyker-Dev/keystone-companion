@@ -351,6 +351,14 @@ while (($line = $readLine()) !== false) {
             }
         }
 
+        $rawConfigOptions = getenv('FAKE_ACP_CONFIG_OPTIONS');
+        if (is_string($rawConfigOptions) && $rawConfigOptions !== '') {
+            $decodedConfigOptions = json_decode($rawConfigOptions, true);
+            if (is_array($decodedConfigOptions)) {
+                $newResult['configOptions'] = $decodedConfigOptions;
+            }
+        }
+
         $send([
             'jsonrpc' => '2.0',
             'id' => $id,
@@ -394,6 +402,16 @@ while (($line = $readLine()) !== false) {
             continue;
         }
 
+        $send([
+            'jsonrpc' => '2.0',
+            'id' => $id,
+            'result' => new stdClass,
+        ]);
+
+        continue;
+    }
+
+    if ($method === 'session/set_config_option') {
         $send([
             'jsonrpc' => '2.0',
             'id' => $id,

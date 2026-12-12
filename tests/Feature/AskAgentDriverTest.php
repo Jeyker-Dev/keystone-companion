@@ -1975,3 +1975,61 @@ it('runs a Claude Code ask through claude-agent-acp in default mode without the 
     expect($started['argv'])->toBe([])
         ->and($setMode['params']['modeId'] ?? null)->toBe('default');
 });
+
+it('applies the selected Claude Code model and effort with set_config_option before the prompt', function (): void {
+    ($this->installAgy)('ask_success', [], 'claude-agent-acp');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 313, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 93, 'agent' => 'claude-code', 'model_id' => 'opus', 'effort_id' => 'high'], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/313/claim' => Http::response([
+            'job' => ['id' => 313, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 93, 'agent' => 'claude-code', 'model_id' => 'opus', 'effort_id' => 'high'], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/93' => Http::response([
+            'ask' => [
+                'id' => 93,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Claude?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/93/chunks' => Http::response(['ok' => true], 200),
+        'https://keystone.test/api/companion/asks/93/permissions/decisions' => Http::response(['decisions' => []], 200),
+        'https://keystone.test/api/companion/asks/93/finish' => Http::response([
+            'message' => ['id' => 93, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $methods = collect(($this->readLog)())
+        ->where('event', 'received')
+        ->pluck('message')
+        ->map(fn (array $message): ?string => $message['method'] ?? null)
+        ->filter()
+        ->values()
+        ->all();
+    $selections = collect(($this->readLog)())
+        ->where('event', 'received')
+        ->pluck('message')
+        ->filter(fn (array $message): bool => ($message['method'] ?? null) === 'session/set_config_option')
+        ->map(fn (array $message): array => [$message['params']['configId'], $message['params']['value']])
+        ->values()
+        ->all();
+
+    expect($selections)->toBe([['model', 'opus'], ['effort', 'high']])
+        ->and(array_search('session/set_model', $methods, true))->toBeFalse()
+        ->and(array_search('session/prompt', $methods, true))->toBeGreaterThan(array_search('session/set_config_option', $methods, true));
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/asks/93/finish'
+        && $request['status'] === 'completed');
+});

@@ -251,3 +251,79 @@ it('omits models and never blocks heartbeats when the throwaway probe fails or h
     'probe crashes on startup' => [['FAKE_ACP_CRASH_ON_PROBE' => '1']],
     'probe hangs on session/new' => [['FAKE_ACP_HANG_ON_PROBE' => '1']],
 ]);
+
+it('learns claude-code models and effort from its ACP config options and sends them in the heartbeat', function (): void {
+    file_put_contents($this->fakeBinDir.'/claude', "#!/bin/sh\necho '2.1.341 (Claude Code)'\nexit 0\n");
+    chmod($this->fakeBinDir.'/claude', 0755);
+
+    ($this->installAgy)('success');
+
+    $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
+    $configOptions = json_encode([
+        [
+            'id' => 'model',
+            'name' => 'Model',
+            'category' => 'model',
+            'type' => 'select',
+            'currentValue' => 'opus',
+            'options' => [
+                ['value' => 'opus', 'name' => 'Opus 5.5'],
+                ['value' => 'haiku', 'name' => 'Haiku 5.5'],
+            ],
+        ],
+        [
+            'id' => 'effort',
+            'name' => 'Effort',
+            'category' => 'thought_level',
+            'type' => 'select',
+            'currentValue' => 'medium',
+            'options' => [
+                ['value' => 'low', 'name' => 'Low'],
+                ['value' => 'medium', 'name' => 'Medium'],
+                ['value' => 'high', 'name' => 'High'],
+            ],
+        ],
+    ], JSON_THROW_ON_ERROR);
+
+    $adapterScript = "#!/bin/sh\n"
+        ."FAKE_ACP_SCENARIO='success' FAKE_ACP_LOG=".escapeshellarg($this->logFile)
+        .' FAKE_ACP_CONFIG_OPTIONS='.escapeshellarg($configOptions).' '
+        .'exec '.escapeshellarg(PHP_BINARY).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
+    file_put_contents($this->fakeBinDir.'/claude-agent-acp', $adapterScript);
+    chmod($this->fakeBinDir.'/claude-agent-acp', 0755);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::response([
+            'heartbeat_interval' => 15,
+            'jobs' => [],
+        ], 200),
+        'https://keystone.test/api/companion/jobs' => Http::response([
+            'poll_interval' => 3,
+            'jobs' => [],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 3])->assertExitCode(0);
+
+    $heartbeats = collect(Http::recorded())
+        ->map(fn (array $pair): Request => $pair[0])
+        ->filter(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/heartbeat')
+        ->values();
+
+    expect($heartbeats->last()['agents'])->toContain([
+        'name' => AgentCli::ClaudeCode->value,
+        'version' => '2.1.341',
+        'models' => [
+            ['id' => 'opus', 'name' => 'Opus 5.5'],
+            ['id' => 'haiku', 'name' => 'Haiku 5.5'],
+        ],
+        'current_model_id' => 'opus',
+        'efforts' => [
+            ['id' => 'low', 'name' => 'Low'],
+            ['id' => 'medium', 'name' => 'Medium'],
+            ['id' => 'high', 'name' => 'High'],
+        ],
+        'current_effort_id' => 'medium',
+        'capabilities' => ['ask'],
+    ]);
+});

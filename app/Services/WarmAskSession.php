@@ -18,6 +18,7 @@ class WarmAskSession
         public readonly ?string $currentModelId,
         public readonly int $lastCompletedMessageId,
         public readonly CarbonImmutable $lastUsedAt,
+        public readonly ?string $currentEffortId = null,
     ) {}
 
     public function isAlive(): bool

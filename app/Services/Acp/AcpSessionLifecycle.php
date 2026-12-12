@@ -2,6 +2,8 @@
 
 namespace App\Services\Acp;
 
+use App\Enums\AgentKind;
+
 class AcpSessionLifecycle
 {
     public const string PHASE_INITIALIZING = 'initializing';
@@ -26,6 +28,11 @@ class AcpSessionLifecycle
 
     private ?string $currentModelId;
 
+    private ?string $currentEffortId;
+
+    /** @var list<array{selection: string, value: string}> */
+    private array $pendingSelections = [];
+
     public function __construct(
         private readonly AcpClient $acp,
         private readonly string $workingDirectory,
@@ -38,12 +45,16 @@ class AcpSessionLifecycle
         ?string $initialPhase = null,
         ?string $initialModelId = null,
         ?string $defaultModelId = null,
+        private readonly AgentKind $agentKind = AgentKind::Antigravity,
+        private readonly ?string $requestedEffortId = null,
+        ?string $initialEffortId = null,
     ) {
         $this->pendingRequestId = $initialRequestId;
         $this->sessionId = $existingSessionId;
         $this->phase = $initialPhase ?? self::PHASE_INITIALIZING;
         $this->currentModelId = $initialModelId;
         $this->defaultModelId = $defaultModelId;
+        $this->currentEffortId = $initialEffortId;
     }
 
     public function isFinished(): bool
@@ -64,6 +75,11 @@ class AcpSessionLifecycle
     public function currentModelId(): ?string
     {
         return $this->currentModelId;
+    }
+
+    public function currentEffortId(): ?string
+    {
+        return $this->currentEffortId;
     }
 
     public function defaultModelId(): ?string
@@ -173,23 +189,34 @@ class AcpSessionLifecycle
         }
 
         if ($this->phase === self::PHASE_SETTING_MODE) {
-            if ($this->requestedModelId !== null && $this->requestedModelId !== '') {
-                $this->phase = self::PHASE_SETTING_MODEL;
-                $this->pendingRequestId = $this->acp->sendRequest('session/set_model', [
-                    'sessionId' => $this->sessionId,
-                    'modelId' => $this->requestedModelId,
-                ]);
+            $this->pendingSelections = $this->requestedSelections();
+
+            if ($this->pendingSelections === []) {
+                $this->sendPrompt();
 
                 return null;
             }
 
-            $this->sendPrompt();
+            $this->sendNextSelection();
 
             return null;
         }
 
         if ($this->phase === self::PHASE_SETTING_MODEL) {
-            $this->currentModelId = $this->requestedModelId;
+            if ($this->pendingSelections !== []) {
+                $this->sendNextSelection();
+
+                return null;
+            }
+
+            if ($this->requestedModelId !== null) {
+                $this->currentModelId = $this->requestedModelId;
+            }
+
+            if ($this->requestedEffortId !== null) {
+                $this->currentEffortId = $this->requestedEffortId;
+            }
+
             $this->sendPrompt();
 
             return null;
@@ -263,5 +290,36 @@ class AcpSessionLifecycle
         $modelId = trim($rawCurrent);
         $this->defaultModelId ??= $modelId;
         $this->currentModelId ??= $modelId;
+    }
+
+    /**
+     * @return list<array{selection: string, value: string}>
+     */
+    private function requestedSelections(): array
+    {
+        $selections = [];
+
+        if ($this->requestedModelId !== null && $this->requestedModelId !== '') {
+            $selections[] = ['selection' => 'model', 'value' => $this->requestedModelId];
+        }
+
+        if ($this->requestedEffortId !== null && $this->agentKind->supportsEffort()) {
+            $selections[] = ['selection' => 'effort', 'value' => $this->requestedEffortId];
+        }
+
+        return $selections;
+    }
+
+    private function sendNextSelection(): void
+    {
+        $selection = array_shift($this->pendingSelections);
+        $this->phase = self::PHASE_SETTING_MODEL;
+
+        $request = $this->agentKind->selectionRequest(
+            (string) $this->sessionId,
+            $selection['selection'],
+            $selection['value'],
+        );
+        $this->pendingRequestId = $this->acp->sendRequest($request['method'], $request['params']);
     }
 }

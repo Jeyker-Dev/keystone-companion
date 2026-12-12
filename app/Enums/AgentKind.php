@@ -20,6 +20,29 @@ enum AgentKind: string
      *
      * @return list<string>
      */
+    public function supportsEffort(): bool
+    {
+        return match ($this) {
+            self::Antigravity => false,
+            self::ClaudeCode => true,
+        };
+    }
+
+    /**
+     * @return array{method: string, params: array<string, string>}
+     */
+    public function selectionRequest(string $sessionId, string $selection, string $value): array
+    {
+        if ($this === self::Antigravity) {
+            return ['method' => 'session/set_model', 'params' => ['sessionId' => $sessionId, 'modelId' => $value]];
+        }
+
+        return [
+            'method' => 'session/set_config_option',
+            'params' => ['sessionId' => $sessionId, 'configId' => $selection, 'value' => $value],
+        ];
+    }
+
     public function acpBinaryNames(): array
     {
         return match ($this) {

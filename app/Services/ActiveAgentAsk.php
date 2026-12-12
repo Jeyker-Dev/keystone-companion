@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Contracts\Clock;
+use App\Enums\AgentKind;
 use App\Exceptions\ServerRequestException;
 use App\Services\Acp\AcpClient;
 use App\Services\Acp\AcpPermissionOptions;
@@ -124,6 +125,9 @@ class ActiveAgentAsk
         ?string $initialModelId = null,
         ?string $defaultModelId = null,
         private readonly string $requiredModeId = self::REQUIRED_MODE_ID,
+        private readonly AgentKind $agentKind = AgentKind::Antigravity,
+        private readonly ?string $requestedEffortId = null,
+        ?string $initialEffortId = null,
     ) {
         $resolvedRepo = realpath($repoPath);
         $this->realRepoPath = $resolvedRepo !== false ? $resolvedRepo : $repoPath;
@@ -143,6 +147,9 @@ class ActiveAgentAsk
             initialPhase: $initialPhase,
             initialModelId: $initialModelId,
             defaultModelId: $defaultModelId,
+            agentKind: $this->agentKind,
+            requestedEffortId: $this->requestedEffortId,
+            initialEffortId: $initialEffortId,
         );
 
         if ($this->lifecycle->isPrompting()) {
@@ -400,6 +407,7 @@ class ActiveAgentAsk
             currentModelId: $this->lifecycle->currentModelId(),
             lastCompletedMessageId: $this->messageId,
             lastUsedAt: $now,
+            currentEffortId: $this->lifecycle->currentEffortId(),
         );
     }
 

@@ -9,6 +9,7 @@ readonly class DetectedAgentData
     /**
      * @param  list<array{id: string, name: string}>|null  $models
      * @param  list<string>|null  $capabilities
+     * @param  list<array{id: string, name: string}>|null  $efforts
      */
     public function __construct(
         public AgentCli $cli,
@@ -16,6 +17,8 @@ readonly class DetectedAgentData
         public ?array $models = null,
         public ?string $currentModelId = null,
         public ?array $capabilities = null,
+        public ?array $efforts = null,
+        public ?string $currentEffortId = null,
     ) {}
 
     /**
@@ -29,6 +32,24 @@ readonly class DetectedAgentData
             models: $models,
             currentModelId: $currentModelId,
             capabilities: $this->capabilities,
+            efforts: $this->efforts,
+            currentEffortId: $this->currentEffortId,
+        );
+    }
+
+    /**
+     * @param  list<array{id: string, name: string}>|null  $efforts
+     */
+    public function withEfforts(?array $efforts, ?string $currentEffortId = null): self
+    {
+        return new self(
+            cli: $this->cli,
+            version: $this->version,
+            models: $this->models,
+            currentModelId: $this->currentModelId,
+            capabilities: $this->capabilities,
+            efforts: $efforts,
+            currentEffortId: $currentEffortId,
         );
     }
 
@@ -39,6 +60,8 @@ readonly class DetectedAgentData
      *     models?: list<array{id: string, name: string}>,
      *     current_model_id?: ?string,
      *     capabilities?: list<string>,
+     *     efforts?: list<array{id: string, name: string}>,
+     *     current_effort_id?: ?string,
      * }
      */
     public function toPayload(): array
@@ -53,6 +76,14 @@ readonly class DetectedAgentData
 
             if ($this->currentModelId !== null) {
                 $payload['current_model_id'] = $this->currentModelId;
+            }
+        }
+
+        if ($this->efforts !== null) {
+            $payload['efforts'] = $this->efforts;
+
+            if ($this->currentEffortId !== null) {
+                $payload['current_effort_id'] = $this->currentEffortId;
             }
         }
 
