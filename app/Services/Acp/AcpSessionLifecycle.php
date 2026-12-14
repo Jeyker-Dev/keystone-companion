@@ -8,13 +8,19 @@ class AcpSessionLifecycle
 {
     public const string PHASE_INITIALIZING = 'initializing';
 
+    public const string PHASE_INITIALIZING_FOR_LOAD = 'initializing_for_load';
+
     public const string PHASE_CREATING_SESSION = 'creating_session';
+
+    public const string PHASE_LOADING_SESSION = 'loading_session';
 
     public const string PHASE_SETTING_MODE = 'setting_mode';
 
     public const string PHASE_SETTING_MODEL = 'setting_model';
 
     public const string PHASE_PROMPTING = 'prompting';
+
+    public const string PHASE_WAITING = 'waiting';
 
     public const string PHASE_FINISHED = 'finished';
 
@@ -23,6 +29,8 @@ class AcpSessionLifecycle
     private int $pendingRequestId;
 
     private ?string $sessionId;
+
+    private bool $supportsLoadSession = false;
 
     private ?string $defaultModelId;
 
@@ -67,6 +75,27 @@ class AcpSessionLifecycle
         return $this->phase === self::PHASE_PROMPTING;
     }
 
+    public function isWaiting(): bool
+    {
+        return $this->phase === self::PHASE_WAITING;
+    }
+
+    public function isReloading(): bool
+    {
+        return $this->phase === self::PHASE_INITIALIZING_FOR_LOAD
+            || $this->phase === self::PHASE_LOADING_SESSION;
+    }
+
+    public function isLoadingSession(): bool
+    {
+        return $this->phase === self::PHASE_LOADING_SESSION;
+    }
+
+    public function supportsLoadSession(): bool
+    {
+        return $this->supportsLoadSession;
+    }
+
     public function sessionId(): ?string
     {
         return $this->sessionId;
@@ -90,6 +119,17 @@ class AcpSessionLifecycle
     public function markFinished(): void
     {
         $this->phase = self::PHASE_FINISHED;
+    }
+
+    public function enterWaiting(): void
+    {
+        $this->phase = self::PHASE_WAITING;
+    }
+
+    public function beginSessionReload(int $initialRequestId): void
+    {
+        $this->phase = self::PHASE_INITIALIZING_FOR_LOAD;
+        $this->pendingRequestId = $initialRequestId;
     }
 
     public function sendFollowUpPrompt(string $prompt): void
@@ -138,9 +178,11 @@ class AcpSessionLifecycle
             $this->acp->stop();
             $this->markFinished();
 
-            $reason = $failedPhase === self::PHASE_SETTING_MODE
-                ? "Failed to set ACP session mode [{$this->requiredModeId}]: {$message}"
-                : "ACP request failed during {$failedPhase}: {$message}";
+            $reason = match ($failedPhase) {
+                self::PHASE_SETTING_MODE => "Failed to set ACP session mode [{$this->requiredModeId}]: {$message}",
+                self::PHASE_INITIALIZING_FOR_LOAD, self::PHASE_LOADING_SESSION => "Agent process stopped while waiting for a reply; ACP request failed during {$failedPhase}: {$message}",
+                default => "ACP request failed during {$failedPhase}: {$message}",
+            };
 
             return [
                 'status' => 'failed',
@@ -153,11 +195,43 @@ class AcpSessionLifecycle
         $result = is_array($response['result'] ?? null) ? $response['result'] : [];
 
         if ($this->phase === self::PHASE_INITIALIZING) {
+            $this->supportsLoadSession = $this->hasLoadSessionCapability($result);
             $this->phase = self::PHASE_CREATING_SESSION;
             $this->pendingRequestId = $this->acp->sendRequest('session/new', [
                 'cwd' => $this->workingDirectory,
                 'mcpServers' => [],
             ]);
+
+            return null;
+        }
+
+        if ($this->phase === self::PHASE_INITIALIZING_FOR_LOAD) {
+            $this->supportsLoadSession = $this->hasLoadSessionCapability($result);
+
+            if (! $this->supportsLoadSession || $this->sessionId === null || $this->sessionId === '') {
+                $this->acp->stop();
+                $this->markFinished();
+
+                return [
+                    'status' => 'failed',
+                    'stop_reason' => null,
+                    'usage' => null,
+                    'failure_reason' => 'Agent process stopped while waiting for a reply; session/load is not supported.',
+                ];
+            }
+
+            $this->phase = self::PHASE_LOADING_SESSION;
+            $this->pendingRequestId = $this->acp->sendRequest('session/load', [
+                'sessionId' => $this->sessionId,
+                'cwd' => $this->workingDirectory,
+                'mcpServers' => [],
+            ]);
+
+            return null;
+        }
+
+        if ($this->phase === self::PHASE_LOADING_SESSION) {
+            $this->phase = self::PHASE_WAITING;
 
             return null;
         }
@@ -268,6 +342,16 @@ class AcpSessionLifecycle
                 ['type' => 'text', 'text' => $prompt],
             ],
         ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $result
+     */
+    private function hasLoadSessionCapability(array $result): bool
+    {
+        $capabilities = $result['agentCapabilities'] ?? null;
+
+        return is_array($capabilities) && ($capabilities['loadSession'] ?? false) === true;
     }
 
     /**

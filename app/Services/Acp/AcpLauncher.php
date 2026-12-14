@@ -46,10 +46,29 @@ class AcpLauncher
         array $arguments = ['acp', '--disable-telemetry'],
     ): array {
         $acp = new AcpClient;
+        $initRequestId = $this->reinitialize($acp, $binaryPath, $workingDirectory, $arguments);
 
+        return [
+            'acp' => $acp,
+            'initialRequestId' => $initRequestId,
+        ];
+    }
+
+    /**
+     * Start or restart an ACP process on an existing client and send `initialize`.
+     *
+     * @param  list<string>  $arguments
+     */
+    public function reinitialize(
+        AcpClient $acp,
+        string $binaryPath,
+        string $workingDirectory,
+        array $arguments = ['acp', '--disable-telemetry'],
+    ): int {
         try {
             $acp->start($binaryPath, $arguments, $workingDirectory);
-            $initRequestId = $acp->sendRequest('initialize', [
+
+            return $acp->sendRequest('initialize', [
                 'protocolVersion' => self::ACP_PROTOCOL_VERSION,
                 'clientCapabilities' => [
                     'fs' => [
@@ -64,10 +83,5 @@ class AcpLauncher
 
             throw new RuntimeException("Failed to start ACP process: {$exception->getMessage()}", 0, $exception);
         }
-
-        return [
-            'acp' => $acp,
-            'initialRequestId' => $initRequestId,
-        ];
     }
 }

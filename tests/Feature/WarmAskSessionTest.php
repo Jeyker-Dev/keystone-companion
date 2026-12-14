@@ -689,8 +689,10 @@ it('keeps agent runs unaffected when a warm ask session exists and reuses the wa
         ], 200),
         'https://keystone.test/api/companion/runs/95/events' => Http::response(['appended' => 1, 'last_sequence' => 1, 'run_status' => 'running'], 201),
         'https://keystone.test/api/companion/runs/95/permissions/decisions' => Http::response(['cancel_requested' => false, 'decisions' => []], 200),
-        'https://keystone.test/api/companion/runs/95/finish' => Http::response(['run' => ['id' => 95, 'status' => 'completed']], 200),
-        'https://keystone.test/api/companion/jobs/651/complete' => Http::response(['job' => ['id' => 651, 'status' => 'completed']], 200),
+        'https://keystone.test/api/companion/runs/95/waiting' => Http::response(['run' => ['id' => 95, 'status' => 'waiting_for_user', 'waiting_since' => '2026-12-02T10:00:16+00:00']], 200),
+        'https://keystone.test/api/companion/runs/95/replies' => Http::response(['cancel_requested' => true, 'replies' => []], 200),
+        'https://keystone.test/api/companion/runs/95/finish' => Http::response(['run' => ['id' => 95, 'status' => 'cancelled']], 200),
+        'https://keystone.test/api/companion/jobs/651/fail' => Http::response(['job' => ['id' => 651, 'status' => 'failed']], 200),
     ]);
 
     $this->artisan('run', ['--max-cycles' => 2])->assertExitCode(0);
@@ -704,7 +706,8 @@ it('keeps agent runs unaffected when a warm ask session exists and reuses the wa
         ->and($cwds)->toContain(realpath($this->repoDir))
         ->and($cwds)->toContain(realpath($this->dataDir.'/worktrees/run-95'));
 
-    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/runs/95/finish' && $r['status'] === 'completed');
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/runs/95/waiting');
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/runs/95/finish' && $r['status'] === 'cancelled');
     Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/151/finish' && $r['status'] === 'completed' && $r['setup_ms'] === 0);
 });
 

@@ -3,8 +3,10 @@
 namespace App\Services;
 
 use App\Contracts\Clock;
+use App\Data\RunReplyData;
 use App\Exceptions\ServerRequestException;
 use App\Services\Acp\AcpClient;
+use App\Services\Acp\AcpLauncher;
 use App\Services\Acp\AcpPermissionOptions;
 use App\Services\Acp\AcpSessionLifecycle;
 use App\Services\Acp\AgentEventMapper;
@@ -21,6 +23,10 @@ class ActiveAgentRun
 
     public const int MAX_FINAL_FLUSH_ATTEMPTS = 3;
 
+    public const int REPLIES_POLL_INTERVAL_SECONDS = 2;
+
+    public const string WAITING_EXIT_FAILURE_REASON = 'Agent process stopped while waiting for a reply.';
+
     private const string REQUIRED_MODE_ID = 'accept-edits';
 
     private readonly AcpSessionLifecycle $lifecycle;
@@ -29,6 +35,9 @@ class ActiveAgentRun
 
     /** @var list<array{sequence: int, type: string, payload: array<string, mixed>}> */
     private array $queuedEvents = [];
+
+    /** @var list<RunReplyData> */
+    private array $queuedReplies = [];
 
     /**
      * @var array<string, array{
@@ -41,7 +50,15 @@ class ActiveAgentRun
 
     private bool $cancelling = false;
 
+    private bool $needsMarkWaiting = false;
+
+    private bool $droppedByServer = false;
+
+    private bool $reloadAttempted = false;
+
     private ?CarbonImmutable $cancelRequestedAt = null;
+
+    private ?CarbonImmutable $nextRepliesPollAt = null;
 
     private string $finalStatus = 'completed';
 
@@ -65,6 +82,8 @@ class ActiveAgentRun
         private readonly GitRepository $git,
         private readonly Clock $clock,
         int $initialRequestId,
+        private readonly ?AcpLauncher $launcher = null,
+        private readonly ?string $acpBinaryPath = null,
     ) {
         $this->lifecycle = new AcpSessionLifecycle(
             acp: $acp,
@@ -72,6 +91,7 @@ class ActiveAgentRun
             requiredModeId: self::REQUIRED_MODE_ID,
             prompt: $prompt,
             initialRequestId: $initialRequestId,
+            stopOnComplete: false,
         );
     }
 
@@ -80,11 +100,16 @@ class ActiveAgentRun
         return $this->lifecycle->isFinished();
     }
 
+    public function isDroppedByServer(): bool
+    {
+        return $this->droppedByServer;
+    }
+
     public function hasPendingPermissions(): bool
     {
         return ! $this->isFinished()
             && ! $this->cancelling
-            && $this->lifecycle->isPrompting()
+            && ($this->lifecycle->isPrompting() || $this->lifecycle->isWaiting())
             && $this->pendingPermissions !== [];
     }
 
@@ -106,7 +131,10 @@ class ActiveAgentRun
         $pump = $this->acp->pump();
 
         foreach ($pump->notifications as $notification) {
-            if (($notification['method'] ?? null) === 'session/update' && is_array($notification['params'] ?? null)) {
+            if (! $this->lifecycle->isLoadingSession()
+                && ($notification['method'] ?? null) === 'session/update'
+                && is_array($notification['params'] ?? null)
+            ) {
                 $mapped = $this->eventMapper->mapSessionUpdate($notification['params']);
 
                 if ($mapped !== null) {
@@ -126,17 +154,51 @@ class ActiveAgentRun
         }
 
         foreach ($pump->responses as $response) {
+            $wasReloading = $this->lifecycle->isReloading();
             $outcome = $this->lifecycle->handleRpcResponse($response, $this->cancelling);
 
-            if ($outcome !== null) {
-                $this->usage = $outcome['usage'];
-                $this->markFinished($outcome['status'], $outcome['stop_reason'], $outcome['failure_reason']);
+            if ($wasReloading && $this->lifecycle->isWaiting()) {
+                $this->reloadAttempted = false;
+                $this->deliverNextQueuedReply();
+
+                continue;
             }
+
+            if ($outcome === null) {
+                continue;
+            }
+
+            $this->usage = $outcome['usage'] ?? $this->usage;
+
+            if ($outcome['status'] === 'completed' && $outcome['stop_reason'] === 'end_turn' && ! $this->cancelling) {
+                $this->lifecycle->enterWaiting();
+
+                if ($this->queuedReplies !== []) {
+                    $this->deliverNextQueuedReply();
+
+                    continue;
+                }
+
+                $this->nextRepliesPollAt = null;
+                $this->flushEventsBestEffort($serverUrl, $token);
+
+                if (! $this->isFinished()) {
+                    $this->markWaitingOnServer($serverUrl, $token);
+                }
+
+                continue;
+            }
+
+            $this->markFinished($outcome['status'], $outcome['stop_reason'], $outcome['failure_reason']);
         }
 
         if (! $this->isFinished() && ! $pump->running) {
             if ($this->cancelling) {
                 $this->markFinished('cancelled', $this->stopReason ?? 'cancelled');
+            } elseif ($this->lifecycle->isWaiting()) {
+                $this->handleProcessStoppedWhileWaiting();
+            } elseif ($this->lifecycle->isReloading()) {
+                $this->markFinished('failed', null, self::WAITING_EXIT_FAILURE_REASON);
             } else {
                 $this->markFinished('failed', null, $this->lifecycle->unexpectedExitReason($pump));
             }
@@ -154,7 +216,14 @@ class ActiveAgentRun
 
     public function pollDecisionsAndTimeouts(string $serverUrl, string $token): void
     {
-        if ($this->isFinished() || ! $this->lifecycle->isPrompting()) {
+        if ($this->isFinished()) {
+            return;
+        }
+
+        $isPrompting = $this->lifecycle->isPrompting();
+        $isWaiting = $this->lifecycle->isWaiting();
+
+        if (! $isPrompting && ! ($isWaiting && $this->pendingPermissions !== [])) {
             return;
         }
 
@@ -203,6 +272,57 @@ class ActiveAgentRun
         }
     }
 
+    public function pollReplies(string $serverUrl, string $token): void
+    {
+        if ($this->isFinished() || $this->cancelling || ! $this->lifecycle->isWaiting()) {
+            return;
+        }
+
+        $now = $this->clock->now();
+
+        if ($this->needsMarkWaiting) {
+            $this->markWaitingOnServer($serverUrl, $token);
+
+            if ($this->isFinished() || $this->needsMarkWaiting) {
+                return;
+            }
+        }
+
+        if ($this->nextRepliesPollAt !== null && $now->lt($this->nextRepliesPollAt)) {
+            return;
+        }
+
+        $this->nextRepliesPollAt = $now->addSeconds(self::REPLIES_POLL_INTERVAL_SECONDS);
+
+        try {
+            $replies = $this->client->fetchRunReplies($serverUrl, $token, $this->runId);
+        } catch (ServerRequestException $exception) {
+            if ($this->isClosedRunStatus($exception)) {
+                $this->dropRunClosedByServer();
+
+                return;
+            }
+
+            if ($exception->isTransient()) {
+                return;
+            }
+
+            throw $exception;
+        }
+
+        if ($replies->cancelRequested) {
+            $this->beginCancellation($now);
+
+            return;
+        }
+
+        foreach ($replies->replies as $reply) {
+            $this->queuedReplies[] = $reply;
+        }
+
+        $this->deliverNextQueuedReply();
+    }
+
     public function cancelGracefully(): void
     {
         if ($this->isFinished() || $this->cancelling) {
@@ -217,6 +337,17 @@ class ActiveAgentRun
      */
     public function finishAndReport(string $serverUrl, string $token): array
     {
+        if ($this->droppedByServer) {
+            $this->acp->stop();
+
+            return [
+                'status' => 'cancelled',
+                'branch' => $this->branchName,
+                'worktree' => $this->worktreeDir,
+                'failure_reason' => null,
+            ];
+        }
+
         $this->acp->stop();
 
         BatchFlusher::flushFinal(
@@ -335,9 +466,16 @@ class ActiveAgentRun
 
     private function beginCancellation(CarbonImmutable $now): void
     {
+        $wasWaiting = $this->lifecycle->isWaiting();
         $this->cancelling = true;
         $this->cancelRequestedAt = $now;
-        $this->lifecycle->sendCancel();
+        $this->queuedReplies = [];
+
+        try {
+            $this->lifecycle->sendCancel();
+        } catch (Throwable) {
+            // Best-effort cancellation notification before stopping the process.
+        }
 
         foreach ($this->pendingPermissions as $pending) {
             $this->acp->sendResponse($pending['rpcId'], [
@@ -346,6 +484,105 @@ class ActiveAgentRun
         }
 
         $this->pendingPermissions = [];
+
+        if ($wasWaiting) {
+            $this->acp->stop();
+            $this->markFinished('cancelled', 'cancelled');
+        }
+    }
+
+    private function deliverNextQueuedReply(): void
+    {
+        if (! $this->lifecycle->isWaiting() || $this->cancelling || $this->queuedReplies === []) {
+            return;
+        }
+
+        $nextReply = array_shift($this->queuedReplies);
+
+        try {
+            $this->lifecycle->sendFollowUpPrompt($nextReply->body);
+        } catch (Throwable) {
+            array_unshift($this->queuedReplies, $nextReply);
+            $this->handleProcessStoppedWhileWaiting();
+        }
+    }
+
+    private function flushEventsBestEffort(string $serverUrl, string $token): void
+    {
+        try {
+            $this->flushEvents($serverUrl, $token);
+        } catch (ServerRequestException $exception) {
+            if ($this->isClosedRunStatus($exception)) {
+                $this->dropRunClosedByServer();
+
+                return;
+            }
+
+            if ($exception->isTransient()) {
+                return;
+            }
+
+            throw $exception;
+        }
+    }
+
+    private function markWaitingOnServer(string $serverUrl, string $token): void
+    {
+        try {
+            $this->client->markRunWaiting($serverUrl, $token, $this->runId);
+            $this->needsMarkWaiting = false;
+        } catch (ServerRequestException $exception) {
+            if ($this->isClosedRunStatus($exception)) {
+                $this->dropRunClosedByServer();
+
+                return;
+            }
+
+            if ($exception->isTransient()) {
+                $this->needsMarkWaiting = true;
+
+                return;
+            }
+
+            throw $exception;
+        }
+    }
+
+    private function handleProcessStoppedWhileWaiting(): void
+    {
+        if ($this->reloadAttempted
+            || ! $this->lifecycle->supportsLoadSession()
+            || $this->lifecycle->sessionId() === null
+            || $this->launcher === null
+            || $this->acpBinaryPath === null
+        ) {
+            $this->markFinished('failed', null, self::WAITING_EXIT_FAILURE_REASON);
+
+            return;
+        }
+
+        $this->reloadAttempted = true;
+
+        try {
+            $initialRequestId = $this->launcher->reinitialize($this->acp, $this->acpBinaryPath, $this->worktreeDir);
+            $this->lifecycle->beginSessionReload($initialRequestId);
+        } catch (Throwable) {
+            $this->markFinished('failed', null, self::WAITING_EXIT_FAILURE_REASON);
+        }
+    }
+
+    private function isClosedRunStatus(ServerRequestException $exception): bool
+    {
+        return in_array($exception->statusCode(), [404, 409], true);
+    }
+
+    private function dropRunClosedByServer(): void
+    {
+        $this->droppedByServer = true;
+        $this->needsMarkWaiting = false;
+        $this->queuedReplies = [];
+        $this->acp->stop();
+        $this->lifecycle->markFinished();
     }
 
     private function markFinished(string $status, ?string $stopReason, ?string $failureReason = null): void

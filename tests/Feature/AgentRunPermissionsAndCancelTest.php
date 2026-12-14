@@ -177,11 +177,18 @@ it('relays session/request_permission and replies with selected option on Allowe
             'last_sequence' => 1,
             'run_status' => 'running',
         ], 201),
-        'https://keystone.test/api/companion/runs/71/finish' => Http::response([
-            'run' => ['id' => 71, 'status' => 'completed'],
+        'https://keystone.test/api/companion/runs/71/waiting' => Http::response([
+            'run' => ['id' => 71, 'status' => 'waiting_for_user', 'waiting_since' => '2026-11-30T21:00:05+00:00'],
         ], 200),
-        'https://keystone.test/api/companion/jobs/201/complete' => Http::response([
-            'job' => ['id' => 201, 'status' => 'completed'],
+        'https://keystone.test/api/companion/runs/71/replies' => Http::response([
+            'cancel_requested' => true,
+            'replies' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/71/finish' => Http::response([
+            'run' => ['id' => 71, 'status' => 'cancelled'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/201/fail' => Http::response([
+            'job' => ['id' => 201, 'status' => 'failed'],
         ], 200),
     ]);
 
@@ -207,7 +214,8 @@ it('relays session/request_permission and replies with selected option on Allowe
             'optionId' => $optionId,
         ]);
 
-    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/71/finish' && $request['status'] === 'completed');
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/71/waiting');
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/71/finish' && $request['status'] === 'cancelled');
 })->with([
     'allowed' => ['allowed', 'allow'],
     'denied' => ['denied', 'deny'],
@@ -228,12 +236,14 @@ it('replies with reject_once when server decision is expired or when local 300s 
     };
 
     Http::fake([
-        'https://keystone.test/api/companion/heartbeat' => Http::response([
-            'heartbeat_interval' => 15,
-            'jobs' => [
-                ['id' => 202, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 72], 'status' => 'pending'],
-            ],
-        ], 200),
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 202, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 72], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
         'https://keystone.test/api/companion/jobs/202/claim' => Http::response([
             'job' => ['id' => 202, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 72], 'status' => 'claimed'],
         ], 200),
@@ -275,12 +285,12 @@ it('replies with reject_once when server decision is expired or when local 300s 
             'last_sequence' => 1,
             'run_status' => 'running',
         ], 201),
-        'https://keystone.test/api/companion/runs/72/finish' => Http::response([
-            'run' => ['id' => 72, 'status' => 'completed'],
+        'https://keystone.test/api/companion/runs/72/waiting' => Http::response([
+            'run' => ['id' => 72, 'status' => 'waiting_for_user', 'waiting_since' => '2026-11-30T21:05:00+00:00'],
         ], 200),
-        'https://keystone.test/api/companion/jobs/202/complete' => Http::response([
-            'job' => ['id' => 202, 'status' => 'completed'],
-        ], 200),
+        'https://keystone.test/api/companion/runs/72/replies' => Http::response([
+            'message' => 'Closed.',
+        ], 404),
     ]);
 
     $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
@@ -454,11 +464,18 @@ it('caps unified diff at 256 KB when finishing large edits while keeping the com
             'cancel_requested' => false,
             'decisions' => [],
         ], 200),
-        'https://keystone.test/api/companion/runs/75/finish' => Http::response([
-            'run' => ['id' => 75, 'status' => 'completed'],
+        'https://keystone.test/api/companion/runs/75/waiting' => Http::response([
+            'run' => ['id' => 75, 'status' => 'waiting_for_user', 'waiting_since' => '2026-11-30T21:00:05+00:00'],
         ], 200),
-        'https://keystone.test/api/companion/jobs/205/complete' => Http::response([
-            'job' => ['id' => 205, 'status' => 'completed'],
+        'https://keystone.test/api/companion/runs/75/replies' => Http::response([
+            'cancel_requested' => true,
+            'replies' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/75/finish' => Http::response([
+            'run' => ['id' => 75, 'status' => 'cancelled'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/205/fail' => Http::response([
+            'job' => ['id' => 205, 'status' => 'failed'],
         ], 200),
     ]);
 
@@ -466,7 +483,7 @@ it('caps unified diff at 256 KB when finishing large edits while keeping the com
 
     Http::assertSent(function (Request $request): bool {
         return $request->url() === 'https://keystone.test/api/companion/runs/75/finish'
-            && $request['status'] === 'completed'
+            && $request['status'] === 'cancelled'
             && ($request['diff_stat']['files'] ?? null) === 1
             && ($request['diff_stat']['insertions'] ?? null) === 9000
             && strlen((string) $request['diff']) <= 262144
@@ -572,12 +589,12 @@ it('polls run decisions every 500 ms while a permission is pending, reverts to 2
             'last_sequence' => 1,
             'run_status' => 'running',
         ], 201),
-        'https://keystone.test/api/companion/runs/76/finish' => Http::response([
-            'run' => ['id' => 76, 'status' => 'completed'],
+        'https://keystone.test/api/companion/runs/76/waiting' => Http::response([
+            'run' => ['id' => 76, 'status' => 'waiting_for_user', 'waiting_since' => '2026-11-30T21:00:05+00:00'],
         ], 200),
-        'https://keystone.test/api/companion/jobs/206/complete' => Http::response([
-            'job' => ['id' => 206, 'status' => 'completed'],
-        ], 200),
+        'https://keystone.test/api/companion/runs/76/replies' => Http::response([
+            'message' => 'Closed.',
+        ], 404),
     ]);
 
     $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
@@ -667,12 +684,12 @@ it('keeps the 2 s decision poll interval on active agent runs when no permission
             'last_sequence' => 1,
             'run_status' => 'running',
         ], 201),
-        'https://keystone.test/api/companion/runs/77/finish' => Http::response([
-            'run' => ['id' => 77, 'status' => 'completed'],
+        'https://keystone.test/api/companion/runs/77/waiting' => Http::response([
+            'run' => ['id' => 77, 'status' => 'waiting_for_user', 'waiting_since' => '2026-11-30T21:00:07+00:00'],
         ], 200),
-        'https://keystone.test/api/companion/jobs/207/complete' => Http::response([
-            'job' => ['id' => 207, 'status' => 'completed'],
-        ], 200),
+        'https://keystone.test/api/companion/runs/77/replies' => Http::response([
+            'message' => 'Closed.',
+        ], 404),
     ]);
 
     $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);

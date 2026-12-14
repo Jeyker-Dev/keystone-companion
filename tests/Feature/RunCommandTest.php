@@ -296,12 +296,12 @@ it('applies 500 ms permission polling independently per active run and active as
             'last_sequence' => 1,
             'run_status' => 'running',
         ], 201),
-        'https://keystone.test/api/companion/runs/101/finish' => Http::response([
-            'run' => ['id' => 101, 'status' => 'completed'],
+        'https://keystone.test/api/companion/runs/101/waiting' => Http::response([
+            'run' => ['id' => 101, 'status' => 'waiting_for_user', 'waiting_since' => '2026-11-30T20:00:05+00:00'],
         ], 200),
-        'https://keystone.test/api/companion/jobs/501/complete' => Http::response([
-            'job' => ['id' => 501, 'status' => 'completed'],
-        ], 200),
+        'https://keystone.test/api/companion/runs/101/replies' => Http::response([
+            'message' => 'Closed.',
+        ], 404),
         'https://keystone.test/api/companion/asks/102' => Http::response([
             'ask' => [
                 'id' => 102,

@@ -378,7 +378,14 @@ class RunCommand extends Command
         if ($now->gte($nextRunPollAt)) {
             $activeRun->flushEvents($config->server, $config->token);
             $activeRun->pollDecisionsAndTimeouts($config->server, $config->token);
+            $activeRun->pollReplies($config->server, $config->token);
             $nextRunPollAt = $this->nextActivePollAt($clock, $activeRun->hasPendingPermissions());
+        }
+
+        if ($activeRun->isDroppedByServer()) {
+            $this->warn("Agent run #{$activeRun->runId} was closed on Keystone.");
+
+            return null;
         }
 
         if ($activeRun->isFinished()) {
