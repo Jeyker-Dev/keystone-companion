@@ -870,11 +870,18 @@ it('runs an ask concurrently with an active agent run, enforces one ask at a tim
             'cancel_requested' => false,
             'decisions' => [],
         ], 200),
-        'https://keystone.test/api/companion/runs/91/finish' => Http::response([
-            'run' => ['id' => 91, 'status' => 'completed'],
+        'https://keystone.test/api/companion/runs/91/waiting' => Http::response([
+            'run' => ['id' => 91, 'status' => 'waiting_for_user', 'waiting_since' => '2026-11-30T20:00:01+00:00'],
         ], 200),
-        'https://keystone.test/api/companion/jobs/401/complete' => Http::response([
-            'job' => ['id' => 401, 'status' => 'completed'],
+        'https://keystone.test/api/companion/runs/91/replies' => Http::response([
+            'cancel_requested' => true,
+            'replies' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/91/finish' => Http::response([
+            'run' => ['id' => 91, 'status' => 'cancelled'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/401/fail' => Http::response([
+            'job' => ['id' => 401, 'status' => 'failed'],
         ], 200),
         'https://keystone.test/api/companion/asks/92' => Http::response([
             'ask' => [
@@ -907,7 +914,8 @@ it('runs an ask concurrently with an active agent run, enforces one ask at a tim
     Http::assertNotSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/jobs/403/claim');
 
     Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/runs/91/permissions/decisions');
-    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/runs/91/finish' && $r['status'] === 'completed');
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/runs/91/waiting');
+    Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/runs/91/finish' && $r['status'] === 'cancelled');
     Http::assertSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/asks/92/finish' && $r['status'] === 'completed');
 
     $startedEntries = collect(($this->readLog)())->where('event', 'started')->values();

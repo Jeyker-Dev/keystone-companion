@@ -14,6 +14,9 @@ $hangOnProbe = getenv('FAKE_ACP_HANG_ON_PROBE') === '1';
 $crashOnProbe = getenv('FAKE_ACP_CRASH_ON_PROBE') === '1';
 $finishFile = getenv('FAKE_ACP_FINISH_FILE') ?: null;
 $streamDir = getenv('FAKE_ACP_STREAM_DIR') ?: null;
+$exitFile = getenv('FAKE_ACP_EXIT_FILE') ?: null;
+$loadSessionSupported = getenv('FAKE_ACP_LOAD_SESSION') === '1';
+$replayOnLoad = getenv('FAKE_ACP_REPLAY_ON_LOAD') === '1';
 $isProbeProcess = str_contains((string) getcwd(), 'keystone-model-probe-');
 
 $log = static function (array $entry) use ($logFile): void {
@@ -48,15 +51,21 @@ $pendingFinishMessages = null;
 $activeStreamPromptId = null;
 $promptCount = 0;
 
-$readLine = static function () use ($finishFile, $streamDir, &$pendingFinishMessages, &$pendingPermissionPromptId, &$activeStreamPromptId, $send): string|false {
+$readLine = static function () use ($finishFile, $streamDir, $exitFile, &$pendingFinishMessages, &$pendingPermissionPromptId, &$activeStreamPromptId, $send): string|false {
     $hasFinishFile = is_string($finishFile) && $finishFile !== '';
     $hasStreamDir = is_string($streamDir) && $streamDir !== '';
+    $hasExitFile = is_string($exitFile) && $exitFile !== '';
 
-    if (! $hasFinishFile && ! $hasStreamDir) {
+    if (! $hasFinishFile && ! $hasStreamDir && ! $hasExitFile) {
         return fgets(STDIN);
     }
 
     while (true) {
+        if ($hasExitFile && is_file($exitFile)) {
+            @unlink($exitFile);
+            exit(0);
+        }
+
         if ($hasFinishFile && $pendingFinishMessages !== null && is_file($finishFile)) {
             foreach ($pendingFinishMessages as $message) {
                 $send($message);
@@ -315,13 +324,53 @@ while (($line = $readLine()) !== false) {
     $params = is_array($decoded['params'] ?? null) ? $decoded['params'] : [];
 
     if ($method === 'initialize') {
+        $initResult = [
+            'protocolVersion' => 1,
+            'agentInfo' => ['name' => 'fake-agy', 'version' => '1.5.20'],
+        ];
+
+        if ($loadSessionSupported) {
+            $initResult['agentCapabilities'] = ['loadSession' => true];
+        }
+
         $send([
             'jsonrpc' => '2.0',
             'id' => $id,
-            'result' => [
-                'protocolVersion' => 1,
-                'agentInfo' => ['name' => 'fake-agy', 'version' => '1.5.20'],
-            ],
+            'result' => $initResult,
+        ]);
+
+        continue;
+    }
+
+    if ($method === 'session/load') {
+        if ($scenario === 'load_session_error') {
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'error' => ['code' => -32602, 'message' => 'Session not found'],
+            ]);
+
+            continue;
+        }
+
+        if ($replayOnLoad) {
+            $send([
+                'jsonrpc' => '2.0',
+                'method' => 'session/update',
+                'params' => [
+                    'sessionId' => $params['sessionId'] ?? $sessionId,
+                    'update' => [
+                        'sessionUpdate' => 'agent_message_chunk',
+                        'content' => ['type' => 'text', 'text' => 'Replayed history message'],
+                    ],
+                ],
+            ]);
+        }
+
+        $send([
+            'jsonrpc' => '2.0',
+            'id' => $id,
+            'result' => new stdClass,
         ]);
 
         continue;
@@ -1048,7 +1097,7 @@ while (($line = $readLine()) !== false) {
             file_put_contents(getcwd().DIRECTORY_SEPARATOR.$worktreeFile, $contents);
         }
 
-        $send([
+        $chunkMessage = [
             'jsonrpc' => '2.0',
             'method' => 'session/update',
             'params' => [
@@ -1058,15 +1107,27 @@ while (($line = $readLine()) !== false) {
                     'content' => ['type' => 'text', 'text' => 'Done!'],
                 ],
             ],
-        ]);
-        $send([
+        ];
+        $stopReasonOverride = getenv('FAKE_ACP_STOP_REASON');
+        $resultMessage = [
             'jsonrpc' => '2.0',
             'id' => $id,
             'result' => [
-                'stopReason' => 'end_turn',
+                'stopReason' => is_string($stopReasonOverride) && $stopReasonOverride !== '' ? $stopReasonOverride : 'end_turn',
                 'usage' => ['input_tokens' => 12, 'output_tokens' => 8],
             ],
-        ]);
+        ];
+
+        if ($scenario === 'wait_file_on_second_prompt' && $promptCount === 2 && is_string($finishFile) && $finishFile !== '') {
+            $pendingPermissionPromptId = $id;
+            $pendingFinishMessages = [$chunkMessage, $resultMessage];
+
+            continue;
+        }
+
+        $send($chunkMessage);
+        $send($resultMessage);
+        $log(['event' => 'prompt_finished', 'prompt_count' => $promptCount]);
 
         continue;
     }

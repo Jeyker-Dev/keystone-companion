@@ -13,6 +13,9 @@ use App\Data\JobsPollResponseData;
 use App\Data\PairingPollResultData;
 use App\Data\RunDecisionsData;
 use App\Data\RunPermissionDecisionData;
+use App\Data\RunRepliesData;
+use App\Data\RunReplyData;
+use App\Data\RunWaitingData;
 use App\Data\StartedPairingData;
 use App\Enums\PairingStatus;
 use App\Exceptions\JobConflictException;
@@ -360,6 +363,76 @@ class KeystoneClient
             $token,
             "/api/companion/runs/{$runId}/permissions/decisions",
             "polling decisions for run #{$runId}",
+        );
+    }
+
+    public function markRunWaiting(string $serverUrl, string $token, int $runId): RunWaitingData
+    {
+        $context = "marking run #{$runId} waiting";
+
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/runs/{$runId}/waiting"),
+            $context,
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), $context);
+        }
+
+        $run = $response->json('run');
+
+        if (! is_array($run) || ! isset($run['id'], $run['status']) || ! is_string($run['status'])) {
+            throw ServerRequestException::invalidPayload($context);
+        }
+
+        return new RunWaitingData(
+            id: (int) $run['id'],
+            status: $run['status'],
+            waitingSince: is_string($run['waiting_since'] ?? null) ? $run['waiting_since'] : null,
+        );
+    }
+
+    public function fetchRunReplies(string $serverUrl, string $token, int $runId): RunRepliesData
+    {
+        $context = "fetching replies for run #{$runId}";
+
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->get("/api/companion/runs/{$runId}/replies"),
+            $context,
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), $context);
+        }
+
+        $body = $response->json();
+
+        if (! is_array($body)) {
+            throw ServerRequestException::invalidPayload($context);
+        }
+
+        $replies = [];
+        $rawReplies = is_array($body['replies'] ?? null) ? $body['replies'] : [];
+
+        foreach ($rawReplies as $raw) {
+            if (! is_array($raw) || ! isset($raw['id'], $raw['body']) || ! is_string($raw['body'])) {
+                continue;
+            }
+
+            $replies[] = new RunReplyData(
+                id: (int) $raw['id'],
+                body: $raw['body'],
+                createdAt: is_string($raw['created_at'] ?? null) ? $raw['created_at'] : null,
+            );
+        }
+
+        return new RunRepliesData(
+            cancelRequested: (bool) ($body['cancel_requested'] ?? false),
+            replies: $replies,
         );
     }
 

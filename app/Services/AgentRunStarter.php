@@ -74,6 +74,8 @@ class AgentRunStarter
             git: $this->git,
             clock: $this->clock,
             initialRequestId: $started['initialRequestId'],
+            launcher: $this->launcher,
+            acpBinaryPath: $binaryPath,
         );
     }
 
