@@ -233,6 +233,12 @@ class ActiveAgentRun
         try {
             $decisions = $this->client->fetchRunDecisions($serverUrl, $token, $this->runId);
         } catch (ServerRequestException $exception) {
+            if ($this->isClosedRunStatus($exception)) {
+                $this->dropRunClosedByServer();
+
+                return;
+            }
+
             if ($exception->isTransient()) {
                 return;
             }
@@ -333,19 +339,14 @@ class ActiveAgentRun
     }
 
     /**
-     * @return array{status: string, branch: string, worktree: string, failure_reason: ?string}
+     * @return array{status: string, dropped: bool, branch: string, worktree: string, failure_reason: ?string}
      */
     public function finishAndReport(string $serverUrl, string $token): array
     {
         if ($this->droppedByServer) {
             $this->acp->stop();
 
-            return [
-                'status' => 'cancelled',
-                'branch' => $this->branchName,
-                'worktree' => $this->worktreeDir,
-                'failure_reason' => null,
-            ];
+            return $this->droppedSummary();
         }
 
         $this->acp->stop();
@@ -383,7 +384,17 @@ class ActiveAgentRun
             'failure_reason' => $this->failureReason,
         ];
 
-        $this->client->finishRun($serverUrl, $token, $this->runId, $payload);
+        try {
+            $this->client->finishRun($serverUrl, $token, $this->runId, $payload);
+        } catch (ServerRequestException $exception) {
+            if ($this->isClosedRunStatus($exception)) {
+                $this->dropRunClosedByServer();
+
+                return $this->droppedSummary();
+            }
+
+            throw $exception;
+        }
 
         try {
             if ($this->finalStatus === 'completed') {
@@ -405,6 +416,7 @@ class ActiveAgentRun
 
         return [
             'status' => $this->finalStatus,
+            'dropped' => false,
             'branch' => $this->branchName,
             'worktree' => $this->worktreeDir,
             'failure_reason' => $this->failureReason,
@@ -583,6 +595,20 @@ class ActiveAgentRun
         $this->queuedReplies = [];
         $this->acp->stop();
         $this->lifecycle->markFinished();
+    }
+
+    /**
+     * @return array{status: string, dropped: bool, branch: string, worktree: string, failure_reason: ?string}
+     */
+    private function droppedSummary(): array
+    {
+        return [
+            'status' => 'dropped',
+            'dropped' => true,
+            'branch' => $this->branchName,
+            'worktree' => $this->worktreeDir,
+            'failure_reason' => null,
+        ];
     }
 
     private function markFinished(string $status, ?string $stopReason, ?string $failureReason = null): void

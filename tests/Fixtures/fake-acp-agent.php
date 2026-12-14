@@ -1108,11 +1108,12 @@ while (($line = $readLine()) !== false) {
                 ],
             ],
         ];
+        $stopReasonOverride = getenv('FAKE_ACP_STOP_REASON');
         $resultMessage = [
             'jsonrpc' => '2.0',
             'id' => $id,
             'result' => [
-                'stopReason' => 'end_turn',
+                'stopReason' => is_string($stopReasonOverride) && $stopReasonOverride !== '' ? $stopReasonOverride : 'end_turn',
                 'usage' => ['input_tokens' => 12, 'output_tokens' => 8],
             ],
         ];

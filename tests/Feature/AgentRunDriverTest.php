@@ -11,6 +11,7 @@ use App\Services\KeystoneClient;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\AssertionFailedError;
 use Symfony\Component\Process\Process;
 
 beforeEach(function (): void {
@@ -111,6 +112,7 @@ function installFakeAgyBinary(
     ?string $exitFile = null,
     bool $loadSession = false,
     bool $replayOnLoad = false,
+    ?string $stopReason = null,
 ): void {
     $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
     $php = PHP_BINARY;
@@ -119,6 +121,7 @@ function installFakeAgyBinary(
     $exitEnv = $exitFile !== null ? 'FAKE_ACP_EXIT_FILE='.escapeshellarg($exitFile).' ' : '';
     $loadSessionEnv = $loadSession ? 'FAKE_ACP_LOAD_SESSION=1 ' : '';
     $replayEnv = $replayOnLoad ? 'FAKE_ACP_REPLAY_ON_LOAD=1 ' : '';
+    $stopReasonEnv = $stopReason !== null ? 'FAKE_ACP_STOP_REASON='.escapeshellarg($stopReason).' ' : '';
 
     $script = "#!/bin/sh\n"
         ."if [ \"\$1\" = \"--version\" ]; then\n"
@@ -132,6 +135,7 @@ function installFakeAgyBinary(
         .$exitEnv
         .$loadSessionEnv
         .$replayEnv
+        .$stopReasonEnv
         .'exec '.escapeshellarg($php).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
 
     $path = $binDir.'/agy';
@@ -1264,4 +1268,378 @@ it('finishes as failed when session/load returns an error after process exit whi
         && $request['status'] === 'failed'
         && str_contains((string) $request['failure_reason'], 'stopped while waiting for a reply'));
     Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/119/fail');
+});
+
+it('drops an expired waiting run on the next replies poll after an earlier waiting poll without posting finish', function (int $statusCode): void {
+    installFakeAgyBinary($this->fakeBinDir, 'success', $this->logFile);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 121, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 721], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/121/claim' => Http::response([
+            'job' => ['id' => 121, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 721], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/721' => Http::response([
+            'run' => [
+                'id' => 721,
+                'agent' => 'antigravity',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-721',
+                'prompt' => 'Expire after waiting',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/721/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/721/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/721/waiting' => Http::response([
+            'run' => ['id' => 721, 'status' => 'waiting_for_user', 'waiting_since' => '2026-11-30T20:00:01+00:00'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/721/replies' => Http::sequence()
+            ->push(['cancel_requested' => false, 'replies' => []], 200)
+            ->push(['message' => 'Closed on server.'], $statusCode),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])
+        ->expectsOutputToContain('Agent run #721 was closed on Keystone.')
+        ->doesntExpectOutputToContain('Active run sync issue')
+        ->assertExitCode(0);
+
+    Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/721/finish');
+    Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/121/complete');
+    Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/121/fail');
+})->with([
+    'not found' => [404],
+    'conflict' => [409],
+]);
+
+it('clears the active run and stops retrying without warning in a loop when finish returns 409', function (): void {
+    installFakeAgyBinary($this->fakeBinDir, 'crash_during_prompt', $this->logFile);
+
+    $finishCalls = 0;
+
+    $this->sleepMillisecondsCallback = function (int $milliseconds) use (&$finishCalls): void {
+        $this->clock->advanceMilliseconds($milliseconds);
+
+        if ($finishCalls >= 2) {
+            throw new AssertionFailedError("finishRun retried {$finishCalls} times after HTTP 409.");
+        }
+    };
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 122, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 722], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/122/claim' => Http::response([
+            'job' => ['id' => 122, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 722], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/722' => Http::response([
+            'run' => [
+                'id' => 722,
+                'agent' => 'antigravity',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-722',
+                'prompt' => 'Finish returns 409',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/722/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/722/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/722/finish' => function () use (&$finishCalls) {
+            $finishCalls++;
+
+            return Http::response(['message' => 'This agent run has already finished.'], 409);
+        },
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])
+        ->expectsOutputToContain('Agent run #722 was closed on Keystone.')
+        ->doesntExpectOutputToContain('Active run sync issue')
+        ->assertExitCode(0);
+
+    expect($finishCalls)->toBe(1);
+    Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/122/complete');
+    Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/122/fail');
+});
+
+it('clears the active run and stops retrying without warning in a loop when finish returns 404', function (): void {
+    installFakeAgyBinary($this->fakeBinDir, 'crash_during_prompt', $this->logFile);
+
+    $finishCalls = 0;
+
+    $this->sleepMillisecondsCallback = function (int $milliseconds) use (&$finishCalls): void {
+        $this->clock->advanceMilliseconds($milliseconds);
+
+        if ($finishCalls >= 2) {
+            throw new AssertionFailedError("finishRun retried {$finishCalls} times after HTTP 404.");
+        }
+    };
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 123, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 723], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/123/claim' => Http::response([
+            'job' => ['id' => 123, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 723], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/723' => Http::response([
+            'run' => [
+                'id' => 723,
+                'agent' => 'antigravity',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-723',
+                'prompt' => 'Finish returns 404',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/723/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/723/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/723/finish' => function () use (&$finishCalls) {
+            $finishCalls++;
+
+            return Http::response(['message' => 'Agent run not found.'], 404);
+        },
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])
+        ->expectsOutputToContain('Agent run #723 was closed on Keystone.')
+        ->doesntExpectOutputToContain('Active run sync issue')
+        ->assertExitCode(0);
+
+    expect($finishCalls)->toBe(1);
+    Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/123/complete');
+    Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/123/fail');
+});
+
+it('retries a transient error on finish without dropping the run', function (): void {
+    installFakeAgyBinary($this->fakeBinDir, 'crash_during_prompt', $this->logFile);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 124, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 724], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/124/claim' => Http::response([
+            'job' => ['id' => 124, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 724], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/724' => Http::response([
+            'run' => [
+                'id' => 724,
+                'agent' => 'antigravity',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-724',
+                'prompt' => 'Transient finish retry',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/724/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/724/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/724/finish' => Http::sequence()
+            ->push(['message' => 'Temporary server error'], 500)
+            ->push(['run' => ['id' => 724, 'status' => 'failed']], 200),
+        'https://keystone.test/api/companion/jobs/124/fail' => Http::response([
+            'job' => ['id' => 124, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])
+        ->expectsOutputToContain('Active run sync issue')
+        ->assertExitCode(0);
+
+    $finishCalls = collect(Http::recorded())
+        ->filter(fn (array $pair): bool => $pair[0]->url() === 'https://keystone.test/api/companion/runs/724/finish')
+        ->count();
+
+    expect($finishCalls)->toBe(2);
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/124/fail');
+});
+
+it('still posts finish and syncs the job normally for completed, cancelled, and failed runs', function (string $expectedStatus): void {
+    $scenario = match ($expectedStatus) {
+        'completed' => 'success',
+        'cancelled' => 'slow_cancel',
+        'failed' => 'crash_during_prompt',
+    };
+    $stopReason = $expectedStatus === 'completed' ? 'max_tokens' : null;
+    installFakeAgyBinary($this->fakeBinDir, $scenario, $this->logFile, stopReason: $stopReason);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 125, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 725], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/125/claim' => Http::response([
+            'job' => ['id' => 125, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 725], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/725' => Http::response([
+            'run' => [
+                'id' => 725,
+                'agent' => 'antigravity',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-725',
+                'prompt' => "Normal {$expectedStatus} finish",
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/725/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/725/permissions/decisions' => Http::response([
+            'cancel_requested' => $expectedStatus === 'cancelled',
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/725/finish' => Http::response([
+            'run' => ['id' => 725, 'status' => $expectedStatus],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/125/complete' => Http::response([
+            'job' => ['id' => 125, 'status' => 'completed'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/125/fail' => Http::response([
+            'job' => ['id' => 125, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/725/finish'
+        && $request['status'] === $expectedStatus);
+
+    if ($expectedStatus === 'completed') {
+        Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/125/complete');
+        Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/125/fail');
+    } else {
+        Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/125/fail');
+        Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/125/complete');
+    }
+})->with(['completed', 'cancelled', 'failed']);
+
+it('reproduces process exit while waiting after server expiry (409 on finish) without looping', function (): void {
+    $exitFile = $this->dataDir.'/exit-after-server-expiry.flag';
+    installFakeAgyBinary($this->fakeBinDir, 'success', $this->logFile, exitFile: $exitFile);
+
+    $finishCalls = 0;
+
+    $this->sleepMillisecondsCallback = function (int $milliseconds) use (&$finishCalls): void {
+        $this->clock->advanceMilliseconds($milliseconds);
+
+        if ($finishCalls >= 2) {
+            throw new AssertionFailedError("finishRun looped {$finishCalls} times with HTTP 409 after process exited while waiting.");
+        }
+    };
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 126, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 726], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/126/claim' => Http::response([
+            'job' => ['id' => 126, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 726], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/726' => Http::response([
+            'run' => [
+                'id' => 726,
+                'agent' => 'antigravity',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-726',
+                'prompt' => 'Wait until server waiting_timeout then process exits',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/726/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/726/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/726/waiting' => Http::response([
+            'run' => ['id' => 726, 'status' => 'waiting_for_user', 'waiting_since' => '2026-11-30T20:00:01+00:00'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/726/replies' => function () use ($exitFile) {
+            // Keystone FetchAgentRunRepliesAction returns 200 even after waiting_timeout expired the run;
+            // simulate the ACP process then exiting while the companion is still in waiting phase.
+            touch($exitFile);
+
+            return Http::response([
+                'cancel_requested' => false,
+                'replies' => [],
+            ], 200);
+        },
+        'https://keystone.test/api/companion/runs/726/finish' => function () use (&$finishCalls) {
+            $finishCalls++;
+
+            return Http::response(['message' => 'This agent run has already finished.'], 409);
+        },
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])
+        ->expectsOutputToContain('Agent run #726 was closed on Keystone.')
+        ->doesntExpectOutputToContain('Active run sync issue')
+        ->assertExitCode(0);
+
+    expect($finishCalls)->toBe(1);
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/726/finish'
+        && $request['status'] === 'failed'
+        && $request['failure_reason'] === ActiveAgentRun::WAITING_EXIT_FAILURE_REASON);
+    Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/126/complete');
+    Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/126/fail');
 });

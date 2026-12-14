@@ -135,7 +135,12 @@ class RunCommand extends Command
 
                         return self::FAILURE;
                     } catch (ServerRequestException $exception) {
-                        $this->warn("Active run sync issue ({$exception->getMessage()}).");
+                        if ($activeRun->isDroppedByServer()) {
+                            $this->warn("Agent run #{$activeRun->runId} was closed on Keystone.");
+                            $activeRun = null;
+                        } else {
+                            $this->warn("Active run sync issue ({$exception->getMessage()}).");
+                        }
                     }
                 }
 
@@ -390,6 +395,13 @@ class RunCommand extends Command
 
         if ($activeRun->isFinished()) {
             $summary = $activeRun->finishAndReport($config->server, $config->token);
+
+            if ($summary['dropped'] || $activeRun->isDroppedByServer()) {
+                $this->warn("Agent run #{$activeRun->runId} was closed on Keystone.");
+
+                return null;
+            }
+
             $this->reportRunOutcome($activeRun->runId, $summary);
 
             return null;
@@ -548,7 +560,7 @@ class RunCommand extends Command
     }
 
     /**
-     * @param  array{status: string, branch: string, worktree: string, failure_reason: ?string}  $summary
+     * @param  array{status: string, dropped?: bool, branch: string, worktree: string, failure_reason: ?string}  $summary
      */
     private function reportRunOutcome(int $runId, array $summary): void
     {

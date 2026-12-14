@@ -200,3 +200,95 @@ it('parses replies and distinguishes transient vs closed errors in KeystoneClien
             ->and($exception->statusCode())->toBe(409);
     }
 });
+
+it('returns a dropped summary and skips job sync when finishRun returns 404 or 409', function (int $statusCode): void {
+    $clock = new class implements Clock
+    {
+        public function now(): CarbonImmutable
+        {
+            return CarbonImmutable::parse('2026-12-14 16:00:00');
+        }
+    };
+
+    $acp = new class extends AcpClient
+    {
+        /** @var list<AcpPumpResultData> */
+        public array $queuedPumps = [];
+
+        public bool $running = true;
+
+        private int $nextId = 2;
+
+        public function pump(): AcpPumpResultData
+        {
+            return array_shift($this->queuedPumps) ?? new AcpPumpResultData([], [], [], $this->running, null);
+        }
+
+        public function isRunning(): bool
+        {
+            return $this->running;
+        }
+
+        public function stop(): void
+        {
+            $this->running = false;
+        }
+
+        public function sendRequest(string $method, array $params): int
+        {
+            return $this->nextId++;
+        }
+
+        public function sendNotification(string $method, array $params): void {}
+
+        public function sendResponse(int|string $id, array $result): void {}
+    };
+
+    Http::fake([
+        'https://keystone.test/api/companion/runs/502/waiting' => Http::response([
+            'run' => ['id' => 502, 'status' => 'waiting_for_user', 'waiting_since' => '2026-12-14T16:00:00+00:00'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/502/finish' => Http::response([
+            'message' => 'Closed on server.',
+        ], $statusCode),
+    ]);
+
+    $run = new ActiveAgentRun(
+        runId: 502,
+        jobId: 602,
+        branchName: 'keystone/run-502',
+        worktreeDir: sys_get_temp_dir(),
+        baseCommit: 'abc123',
+        prompt: 'Start',
+        acp: $acp,
+        eventMapper: app(AgentEventMapper::class),
+        client: app(KeystoneClient::class),
+        git: app(GitRepository::class),
+        clock: $clock,
+        initialRequestId: 1,
+    );
+
+    $acp->queuedPumps = [
+        new AcpPumpResultData([['jsonrpc' => '2.0', 'id' => 1, 'result' => ['protocolVersion' => 1]]], [], [], true, null),
+        new AcpPumpResultData([['jsonrpc' => '2.0', 'id' => 2, 'result' => ['sessionId' => 'sess-502']]], [], [], true, null),
+        new AcpPumpResultData([['jsonrpc' => '2.0', 'id' => 3, 'result' => []]], [], [], true, null),
+        new AcpPumpResultData([['jsonrpc' => '2.0', 'id' => 4, 'result' => ['stopReason' => 'end_turn']]], [], [], true, null),
+        new AcpPumpResultData([], [], [], false, 0),
+    ];
+
+    for ($i = 0; $i < 5; $i++) {
+        $run->pump('https://keystone.test', 'kc_token');
+    }
+
+    expect($run->isFinished())->toBeTrue()
+        ->and($run->isDroppedByServer())->toBeFalse();
+
+    $summary = $run->finishAndReport('https://keystone.test', 'kc_token');
+
+    expect($run->isDroppedByServer())->toBeTrue()
+        ->and($summary['status'])->toBe('dropped')
+        ->and($summary['dropped'])->toBeTrue();
+
+    Http::assertNotSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/jobs/602/complete');
+    Http::assertNotSent(fn (Request $r): bool => $r->url() === 'https://keystone.test/api/companion/jobs/602/fail');
+})->with([404, 409]);
