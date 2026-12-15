@@ -423,10 +423,13 @@ class KeystoneClient
                 continue;
             }
 
+            $rawModeId = $raw['mode_id'] ?? null;
+
             $replies[] = new RunReplyData(
                 id: (int) $raw['id'],
                 body: $raw['body'],
                 createdAt: is_string($raw['created_at'] ?? null) ? $raw['created_at'] : null,
+                modeId: is_string($rawModeId) && trim($rawModeId) !== '' ? trim($rawModeId) : null,
             );
         }
 
@@ -587,6 +590,26 @@ class KeystoneClient
         if (! $response->successful()) {
             throw ServerRequestException::fromStatus($response->status(), "finishing ask #{$messageId}");
         }
+    }
+
+    /**
+     * @param  array{status: string, content?: string, sources?: list<int>, failure_reason?: string}  $payload
+     * @return string The run brief status Keystone reports after the finish.
+     */
+    public function finishRunBriefDraft(string $serverUrl, string $token, int $runBriefId, array $payload): string
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/run-briefs/{$runBriefId}/finish", $payload),
+            "finishing run brief #{$runBriefId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "finishing run brief #{$runBriefId}");
+        }
+
+        return (string) $response->json('run_brief.status');
     }
 
     /**

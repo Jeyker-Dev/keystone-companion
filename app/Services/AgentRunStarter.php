@@ -19,6 +19,7 @@ class AgentRunStarter
         private readonly GitRepository $git,
         private readonly AgentEventMapper $eventMapper,
         private readonly Clock $clock,
+        private readonly WorktreeSetupRunner $worktreeSetup,
     ) {}
 
     public function start(CompanionConfigData $config, CompanionJobData $job): ?ActiveAgentRun
@@ -34,14 +35,15 @@ class AgentRunStarter
         $run = $this->client->getRun($config->server, $config->token, (int) $runId);
 
         $agentKind = AgentKind::tryFrom($run->agent);
-        $binaryPath = $agentKind !== null ? $this->launcher->findAllowlistedBinary($agentKind) : null;
 
-        if ($agentKind !== AgentKind::Antigravity) {
-            return $this->failPreLaunch($config, $job->id, $run->id, "Unsupported agent [{$run->agent}]. Only Antigravity is supported.");
+        if ($agentKind !== AgentKind::Antigravity && $agentKind !== AgentKind::OpenCode) {
+            return $this->failPreLaunch($config, $job->id, $run->id, "Unsupported agent [{$run->agent}]. Only Antigravity and OpenCode are supported.");
         }
 
+        $binaryPath = $this->launcher->findAllowlistedBinary($agentKind);
+
         if ($binaryPath === null) {
-            return $this->failPreLaunch($config, $job->id, $run->id, 'Antigravity CLI binary was not found on PATH.');
+            return $this->failPreLaunch($config, $job->id, $run->id, $agentKind->missingBinaryMessage());
         }
 
         $repoPath = $this->launcher->resolveLinkedRepo($config, $run->projectId);
@@ -56,7 +58,13 @@ class AgentRunStarter
         try {
             $baseCommit = $this->git->headCommit($repoPath);
             $this->git->createWorktree($repoPath, $run->branchName, $worktreeDir);
-            $started = $this->launcher->startAndInitialize($binaryPath, $worktreeDir);
+            $setupCommand = $config->setupFor($run->projectId);
+
+            if ($setupCommand !== null) {
+                $this->worktreeSetup->run($setupCommand, $worktreeDir, $run->id);
+            }
+
+            $started = $this->launcher->startAndInitialize($binaryPath, $worktreeDir, $agentKind->acpArguments());
         } catch (Throwable $exception) {
             return $this->failPreLaunch($config, $job->id, $run->id, $exception->getMessage());
         }
@@ -76,6 +84,7 @@ class AgentRunStarter
             initialRequestId: $started['initialRequestId'],
             launcher: $this->launcher,
             acpBinaryPath: $binaryPath,
+            agentKind: $agentKind,
         );
     }
 

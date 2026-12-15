@@ -16,6 +16,7 @@ use App\Services\SymfonyProcessRunner;
 use App\Services\SystemClock;
 use App\Services\SystemSleeper;
 use App\Services\SystemTerminal;
+use App\Services\WorktreeSetupRunner;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Support\ServiceProvider;
 
@@ -30,6 +31,7 @@ class AppServiceProvider extends ServiceProvider
     {
         $this->app->singleton(HttpFactory::class, static fn (): HttpFactory => new HttpFactory);
         $this->app->singleton(ConfigStore::class);
+        $this->app->singleton(WorktreeSetupRunner::class);
         $this->app->singleton(AgentDetector::class);
         $this->app->singleton(AgentModelDiscovery::class);
         $this->app->singleton(Clock::class, SystemClock::class);

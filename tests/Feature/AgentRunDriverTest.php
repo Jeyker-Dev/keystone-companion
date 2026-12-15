@@ -11,6 +11,7 @@ use App\Services\KeystoneClient;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use PHPUnit\Framework\AssertionFailedError;
 use Symfony\Component\Process\Process;
 
@@ -139,6 +140,33 @@ function installFakeAgyBinary(
         .'exec '.escapeshellarg($php).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
 
     $path = $binDir.'/agy';
+    file_put_contents($path, $script);
+    chmod($path, 0755);
+}
+
+function installFakeOpenCodeBinary(
+    string $binDir,
+    string $scenario,
+    string $logFile,
+    ?string $setModeErrorMode = null,
+): void {
+    $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
+    $php = PHP_BINARY;
+    $setModeErrorEnv = $setModeErrorMode !== null
+        ? 'FAKE_ACP_SET_MODE_ERROR_MODE='.escapeshellarg($setModeErrorMode).' '
+        : '';
+
+    $script = "#!/bin/sh\n"
+        ."if [ \"\$1\" = \"--version\" ]; then\n"
+        ."  echo '1.19.6'\n"
+        ."  exit 0\n"
+        ."fi\n"
+        .'FAKE_ACP_SCENARIO='.escapeshellarg($scenario).' '
+        .'FAKE_ACP_LOG='.escapeshellarg($logFile).' '
+        .$setModeErrorEnv
+        .'exec '.escapeshellarg($php).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
+
+    $path = $binDir.'/opencode';
     file_put_contents($path, $script);
     chmod($path, 0755);
 }
@@ -1642,4 +1670,333 @@ it('reproduces process exit while waiting after server expiry (409 on finish) wi
         && $request['failure_reason'] === ActiveAgentRun::WAITING_EXIT_FAILURE_REASON);
     Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/126/complete');
     Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/126/fail');
+});
+
+it('starts an OpenCode run with opencode acp and sets initial mode plan instead of accept-edits', function (): void {
+    installFakeOpenCodeBinary($this->fakeBinDir, 'success', $this->logFile);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 130, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 801], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/130/claim' => Http::response([
+            'job' => ['id' => 130, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 801], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/801' => Http::response([
+            'run' => [
+                'id' => 801,
+                'agent' => 'opencode',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-801',
+                'prompt' => 'Draft the implementation plan',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/801/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/801/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/801/waiting' => Http::response([
+            'run' => ['id' => 801, 'status' => 'waiting_for_user', 'waiting_since' => '2026-12-14T20:00:01+00:00'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/801/replies' => Http::response([
+            'cancel_requested' => true,
+            'replies' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/801/finish' => Http::response([
+            'run' => ['id' => 801, 'status' => 'cancelled'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/130/fail' => Http::response([
+            'job' => ['id' => 130, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $logEntries = readAcpLog($this->logFile);
+    $started = collect($logEntries)->firstWhere('event', 'started');
+    $receivedMethods = collect($logEntries)
+        ->where('event', 'received')
+        ->pluck('message.method')
+        ->filter()
+        ->values()
+        ->all();
+    $setModeMessage = collect($logEntries)
+        ->where('event', 'received')
+        ->first(fn (array $entry): bool => ($entry['message']['method'] ?? null) === 'session/set_mode');
+
+    expect($started['argv'])->toBe(['acp'])
+        ->and($receivedMethods)->toBe(['initialize', 'session/new', 'session/set_mode', 'session/prompt'])
+        ->and($setModeMessage['message']['params']['modeId'])->toBe('plan');
+});
+
+it('reports the OpenCode missing binary error when opencode is not on PATH', function (): void {
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::response([
+            'heartbeat_interval' => 15,
+            'jobs' => [
+                ['id' => 131, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 802], 'status' => 'pending'],
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/131/claim' => Http::response([
+            'job' => ['id' => 131, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 802], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/802' => Http::response([
+            'run' => [
+                'id' => 802,
+                'agent' => 'opencode',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-802',
+                'prompt' => 'Missing opencode',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/802/finish' => Http::response([
+            'run' => ['id' => 802, 'status' => 'failed'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/131/fail' => Http::response([
+            'job' => ['id' => 131, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    expect(is_file($this->logFile))->toBeFalse();
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/802/finish'
+        && $request['status'] === 'failed'
+        && $request['failure_reason'] === 'OpenCode CLI binary was not found on PATH.');
+});
+
+it('switches an OpenCode run to build mode before sending a reply with mode_id build', function (): void {
+    installFakeOpenCodeBinary($this->fakeBinDir, 'success', $this->logFile);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 132, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 803], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/132/claim' => Http::response([
+            'job' => ['id' => 132, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 803], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/803' => Http::response([
+            'run' => [
+                'id' => 803,
+                'agent' => 'opencode',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-803',
+                'prompt' => 'Plan the feature',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/803/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/803/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/803/waiting' => Http::response([
+            'run' => ['id' => 803, 'status' => 'waiting_for_user', 'waiting_since' => '2026-12-14T20:00:01+00:00'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/803/replies' => Http::sequence()
+            ->push([
+                'cancel_requested' => false,
+                'replies' => [
+                    ['id' => 21, 'body' => 'Execute the plan.', 'mode_id' => 'build', 'created_at' => '2026-12-14T20:00:02+00:00'],
+                ],
+            ], 200)
+            ->push(['message' => 'Closed.'], 404),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $logEntries = readAcpLog($this->logFile);
+    $receivedMessages = collect($logEntries)
+        ->where('event', 'received')
+        ->pluck('message')
+        ->values();
+
+    $setModes = $receivedMessages->filter(fn (array $m): bool => ($m['method'] ?? null) === 'session/set_mode')->values();
+    $prompts = $receivedMessages->filter(fn (array $m): bool => ($m['method'] ?? null) === 'session/prompt')->values();
+
+    expect($receivedMessages->pluck('method')->filter()->values()->all())->toBe([
+        'initialize',
+        'session/new',
+        'session/set_mode',
+        'session/prompt',
+        'session/set_mode',
+        'session/prompt',
+    ])
+        ->and($setModes)->toHaveCount(2)
+        ->and($setModes[0]['params']['modeId'])->toBe('plan')
+        ->and($setModes[1]['params'])->toBe(['sessionId' => 'sess-fake-1', 'modeId' => 'build'])
+        ->and($prompts[0]['params']['prompt'][0]['text'])->toBe('Plan the feature')
+        ->and($prompts[1]['params']['prompt'][0]['text'])->toBe('Execute the plan.');
+
+    $buildResponseIdx = collect($logEntries)->search(fn (array $e): bool => ($e['event'] ?? null) === 'set_mode_responded' && ($e['modeId'] ?? null) === 'build');
+    $secondPromptIdx = collect($logEntries)->search(fn (array $e): bool => ($e['event'] ?? null) === 'received' && ($e['message']['method'] ?? null) === 'session/prompt' && ($e['message']['params']['prompt'][0]['text'] ?? null) === 'Execute the plan.');
+
+    expect($buildResponseIdx)->not->toBeFalse()
+        ->and($secondPromptIdx)->not->toBeFalse()
+        ->and($buildResponseIdx)->toBeLessThan($secondPromptIdx);
+});
+
+it('finishes the run as failed without sending the prompt when session/set_mode build returns an error', function (): void {
+    installFakeOpenCodeBinary($this->fakeBinDir, 'success', $this->logFile, setModeErrorMode: 'build');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 133, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 804], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/133/claim' => Http::response([
+            'job' => ['id' => 133, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 804], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/804' => Http::response([
+            'run' => [
+                'id' => 804,
+                'agent' => 'opencode',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-804',
+                'prompt' => 'Plan first',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/804/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/804/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/804/waiting' => Http::response([
+            'run' => ['id' => 804, 'status' => 'waiting_for_user', 'waiting_since' => '2026-12-14T20:00:01+00:00'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/804/replies' => Http::response([
+            'cancel_requested' => false,
+            'replies' => [
+                ['id' => 22, 'body' => 'Execute the plan.', 'mode_id' => 'build', 'created_at' => '2026-12-14T20:00:02+00:00'],
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/804/finish' => Http::response([
+            'run' => ['id' => 804, 'status' => 'failed'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/133/fail' => Http::response([
+            'job' => ['id' => 133, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $receivedMethods = collect(readAcpLog($this->logFile))
+        ->where('event', 'received')
+        ->pluck('message.method')
+        ->filter()
+        ->values()
+        ->all();
+
+    expect($receivedMethods)->toBe([
+        'initialize',
+        'session/new',
+        'session/set_mode',
+        'session/prompt',
+        'session/set_mode',
+    ]);
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/804/finish'
+        && $request['status'] === 'failed'
+        && $request['failure_reason'] === 'Could not switch OpenCode to build mode.');
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/133/fail');
+});
+
+it('ignores and logs an unknown reply mode_id without applying set_mode or stopping the run', function (): void {
+    Log::spy();
+    installFakeOpenCodeBinary($this->fakeBinDir, 'success', $this->logFile);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 134, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 805], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/134/claim' => Http::response([
+            'job' => ['id' => 134, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 805], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/805' => Http::response([
+            'run' => [
+                'id' => 805,
+                'agent' => 'opencode',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-805',
+                'prompt' => 'Plan first',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/805/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/805/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/805/waiting' => Http::response([
+            'run' => ['id' => 805, 'status' => 'waiting_for_user', 'waiting_since' => '2026-12-14T20:00:01+00:00'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/805/replies' => Http::sequence()
+            ->push([
+                'cancel_requested' => false,
+                'replies' => [
+                    ['id' => 23, 'body' => 'Keep refining plan', 'mode_id' => 'gentle-orchestrator', 'created_at' => '2026-12-14T20:00:02+00:00'],
+                ],
+            ], 200)
+            ->push(['message' => 'Closed.'], 404),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $receivedMethods = collect(readAcpLog($this->logFile))
+        ->where('event', 'received')
+        ->pluck('message.method')
+        ->filter()
+        ->values()
+        ->all();
+
+    expect($receivedMethods)->toBe([
+        'initialize',
+        'session/new',
+        'session/set_mode',
+        'session/prompt',
+        'session/prompt',
+    ]);
+
+    Log::shouldHaveReceived('warning')->once();
+    Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/805/finish');
 });

@@ -143,6 +143,8 @@ Each run checks out branch `keystone/run-<id>` in that isolated worktree, commit
 2. Answers `ping` jobs with `{"pong": true, "companion_version": "..."}`.
 3. Executes `agent_run` jobs for Antigravity by spawning `agy acp --disable-telemetry` in the run's isolated worktree, enforcing `session/set_mode` (`accept-edits`), streaming mapped `session/update` events with monotonically increasing sequences, relaying `session/request_permission` prompts to Keystone for web approval (300-second local rejection fallback), and honoring web cancellation requests (`session/cancel` with a 10-second grace timeout).
 
+4. Executes `run_brief_draft` jobs with the agent named in the payload (Antigravity when absent) in an empty scratch folder with no repository, sends the payload messages as one prompt in plan (Antigravity, OpenCode) or default (Claude Code) mode, denies every permission request, and posts the trimmed text back to `POST /api/companion/run-briefs/{id}/finish`. A run takes at most 100 seconds; a timeout, empty reply, or launch failure is posted as `failed` with a short reason.
+
 Any other job type or unsupported agent is rejected and reported as failed.
 
 ## Development

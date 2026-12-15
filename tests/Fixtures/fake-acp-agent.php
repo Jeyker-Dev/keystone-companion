@@ -7,6 +7,7 @@ $logFile = getenv('FAKE_ACP_LOG') ?: null;
 $worktreeFile = getenv('FAKE_ACP_TOUCH_FILE') ?: null;
 $rawModels = getenv('FAKE_ACP_MODELS') ?: null;
 $setModelError = getenv('FAKE_ACP_SET_MODEL_ERROR') === '1';
+$setModeErrorMode = getenv('FAKE_ACP_SET_MODE_ERROR_MODE') ?: null;
 $crashOnPrompt = is_numeric(getenv('FAKE_ACP_CRASH_ON_PROMPT')) ? (int) getenv('FAKE_ACP_CRASH_ON_PROMPT') : null;
 $crashOnceFile = getenv('FAKE_ACP_CRASH_ONCE_FILE') ?: null;
 $exitAfterPrompt = is_numeric(getenv('FAKE_ACP_EXIT_AFTER_PROMPT')) ? (int) getenv('FAKE_ACP_EXIT_AFTER_PROMPT') : null;
@@ -429,11 +430,22 @@ while (($line = $readLine()) !== false) {
             exit(0);
         }
 
+        if ($setModeErrorMode !== null && $requestedModeId === $setModeErrorMode) {
+            $send([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'error' => ['code' => -32602, 'message' => "Mode {$requestedModeId} is unavailable"],
+            ]);
+
+            continue;
+        }
+
         $send([
             'jsonrpc' => '2.0',
             'id' => $id,
             'result' => new stdClass,
         ]);
+        $log(['event' => 'set_mode_responded', 'modeId' => $requestedModeId]);
 
         continue;
     }
