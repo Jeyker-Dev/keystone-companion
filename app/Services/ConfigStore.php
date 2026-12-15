@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Data\CompanionConfigData;
 use App\Exceptions\CorruptedConfigException;
+use InvalidArgumentException;
 use JsonException;
 use RuntimeException;
 
@@ -118,10 +119,13 @@ class ConfigStore
 
         ksort($links);
 
+        $setup = $this->parseSetup($decoded, $path);
+
         return new CompanionConfigData(
             server: rtrim(trim($server), '/'),
             token: trim($token),
             links: $links,
+            setup: $setup,
         );
     }
 
@@ -143,6 +147,12 @@ class ConfigStore
             $serializedLinks[(string) $projectId] = $repoPath;
         }
 
+        $serializedSetup = [];
+
+        foreach ($config->setup as $projectId => $command) {
+            $serializedSetup[(string) $projectId] = array_values($command);
+        }
+
         $payload = [
             'server' => rtrim($config->server, '/'),
             'token' => $config->token,
@@ -150,6 +160,10 @@ class ConfigStore
 
         if ($serializedLinks !== []) {
             $payload['links'] = $serializedLinks;
+        }
+
+        if ($serializedSetup !== []) {
+            $payload['setup'] = $serializedSetup;
         }
 
         $encoded = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR).PHP_EOL;
@@ -192,6 +206,41 @@ class ConfigStore
         }
 
         return @unlink($path);
+    }
+
+    /**
+     * @param  array<mixed>  $decoded
+     * @return array<int, list<string>>
+     */
+    private function parseSetup(array $decoded, string $path): array
+    {
+        if (! array_key_exists('setup', $decoded)) {
+            return [];
+        }
+
+        $rawSetup = $decoded['setup'];
+
+        if (! is_array($rawSetup)) {
+            throw CorruptedConfigException::invalidSetup($path, 'The setup section must be an object keyed by project ID.');
+        }
+
+        $setup = [];
+
+        foreach ($rawSetup as $projectId => $command) {
+            if ((! is_int($projectId) && ! ctype_digit((string) $projectId)) || (int) $projectId <= 0) {
+                throw CorruptedConfigException::invalidSetup($path, 'Setup project IDs must be positive integers.');
+            }
+
+            try {
+                $setup[(int) $projectId] = SetupCommandValidator::validate($command);
+            } catch (InvalidArgumentException $exception) {
+                throw CorruptedConfigException::invalidSetup($path, $exception->getMessage());
+            }
+        }
+
+        ksort($setup);
+
+        return $setup;
     }
 
     private function linuxConfigDir(): string

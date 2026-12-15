@@ -104,6 +104,7 @@ class PairCommand extends Command
                     server: $serverUrl,
                     token: $poll->token,
                     links: $existing?->links ?? [],
+                    setup: $existing?->setup ?? [],
                 ));
 
                 $pairedName = $poll->deviceName ?? $deviceName;
