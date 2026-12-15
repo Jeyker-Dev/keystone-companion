@@ -423,10 +423,13 @@ class KeystoneClient
                 continue;
             }
 
+            $rawModeId = $raw['mode_id'] ?? null;
+
             $replies[] = new RunReplyData(
                 id: (int) $raw['id'],
                 body: $raw['body'],
                 createdAt: is_string($raw['created_at'] ?? null) ? $raw['created_at'] : null,
+                modeId: is_string($rawModeId) && trim($rawModeId) !== '' ? trim($rawModeId) : null,
             );
         }
 

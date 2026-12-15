@@ -16,6 +16,8 @@ class AcpSessionLifecycle
 
     public const string PHASE_SETTING_MODE = 'setting_mode';
 
+    public const string PHASE_SETTING_REPLY_MODE = 'setting_reply_mode';
+
     public const string PHASE_SETTING_MODEL = 'setting_model';
 
     public const string PHASE_PROMPTING = 'prompting';
@@ -23,6 +25,8 @@ class AcpSessionLifecycle
     public const string PHASE_WAITING = 'waiting';
 
     public const string PHASE_FINISHED = 'finished';
+
+    public const string REPLY_MODE_SWITCH_FAILURE_REASON = 'Could not switch OpenCode to build mode.';
 
     private string $phase;
 
@@ -37,6 +41,8 @@ class AcpSessionLifecycle
     private ?string $currentModelId;
 
     private ?string $currentEffortId;
+
+    private ?string $pendingFollowUpPrompt = null;
 
     /** @var list<array{selection: string, value: string}> */
     private array $pendingSelections = [];
@@ -78,6 +84,11 @@ class AcpSessionLifecycle
     public function isWaiting(): bool
     {
         return $this->phase === self::PHASE_WAITING;
+    }
+
+    public function isSettingReplyMode(): bool
+    {
+        return $this->phase === self::PHASE_SETTING_REPLY_MODE;
     }
 
     public function isReloading(): bool
@@ -137,6 +148,18 @@ class AcpSessionLifecycle
         $this->sendPromptText($prompt);
     }
 
+    public function sendFollowUpPromptWithMode(string $prompt, string $modeId): void
+    {
+        $requestId = $this->acp->sendRequest('session/set_mode', [
+            'sessionId' => $this->sessionId,
+            'modeId' => $modeId,
+        ]);
+
+        $this->pendingRequestId = $requestId;
+        $this->pendingFollowUpPrompt = $prompt;
+        $this->phase = self::PHASE_SETTING_REPLY_MODE;
+    }
+
     public function sendCancel(): void
     {
         if ($this->sessionId === null) {
@@ -175,11 +198,13 @@ class AcpSessionLifecycle
 
             $message = is_string($error['message'] ?? null) ? $error['message'] : 'unknown ACP error';
             $failedPhase = $this->phase;
+            $this->pendingFollowUpPrompt = null;
             $this->acp->stop();
             $this->markFinished();
 
             $reason = match ($failedPhase) {
                 self::PHASE_SETTING_MODE => "Failed to set ACP session mode [{$this->requiredModeId}]: {$message}",
+                self::PHASE_SETTING_REPLY_MODE => self::REPLY_MODE_SWITCH_FAILURE_REASON,
                 self::PHASE_INITIALIZING_FOR_LOAD, self::PHASE_LOADING_SESSION => "Agent process stopped while waiting for a reply; ACP request failed during {$failedPhase}: {$message}",
                 default => "ACP request failed during {$failedPhase}: {$message}",
             };
@@ -272,6 +297,27 @@ class AcpSessionLifecycle
             }
 
             $this->sendNextSelection();
+
+            return null;
+        }
+
+        if ($this->phase === self::PHASE_SETTING_REPLY_MODE) {
+            $prompt = $this->pendingFollowUpPrompt;
+            $this->pendingFollowUpPrompt = null;
+
+            if ($cancelling || $prompt === null) {
+                $this->acp->stop();
+                $this->markFinished();
+
+                return [
+                    'status' => 'cancelled',
+                    'stop_reason' => 'cancelled',
+                    'usage' => null,
+                    'failure_reason' => null,
+                ];
+            }
+
+            $this->sendPromptText($prompt);
 
             return null;
         }

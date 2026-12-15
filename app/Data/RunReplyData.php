@@ -8,5 +8,6 @@ readonly class RunReplyData
         public int $id,
         public string $body,
         public ?string $createdAt,
+        public ?string $modeId = null,
     ) {}
 }

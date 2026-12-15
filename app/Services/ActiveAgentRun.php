@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Contracts\Clock;
 use App\Data\RunReplyData;
+use App\Enums\AgentKind;
 use App\Exceptions\ServerRequestException;
 use App\Services\Acp\AcpClient;
 use App\Services\Acp\AcpLauncher;
@@ -11,6 +12,7 @@ use App\Services\Acp\AcpPermissionOptions;
 use App\Services\Acp\AcpSessionLifecycle;
 use App\Services\Acp\AgentEventMapper;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 class ActiveAgentRun
@@ -27,7 +29,9 @@ class ActiveAgentRun
 
     public const string WAITING_EXIT_FAILURE_REASON = 'Agent process stopped while waiting for a reply.';
 
-    private const string REQUIRED_MODE_ID = 'accept-edits';
+    public const string BUILD_MODE_SWITCH_FAILURE_REASON = AcpSessionLifecycle::REPLY_MODE_SWITCH_FAILURE_REASON;
+
+    private const string REPLY_BUILD_MODE_ID = 'build';
 
     private readonly AcpSessionLifecycle $lifecycle;
 
@@ -84,14 +88,16 @@ class ActiveAgentRun
         int $initialRequestId,
         private readonly ?AcpLauncher $launcher = null,
         private readonly ?string $acpBinaryPath = null,
+        private readonly AgentKind $agentKind = AgentKind::Antigravity,
     ) {
         $this->lifecycle = new AcpSessionLifecycle(
             acp: $acp,
             workingDirectory: $worktreeDir,
-            requiredModeId: self::REQUIRED_MODE_ID,
+            requiredModeId: $agentKind->runStartModeId(),
             prompt: $prompt,
             initialRequestId: $initialRequestId,
             stopOnComplete: false,
+            agentKind: $agentKind,
         );
     }
 
@@ -199,6 +205,8 @@ class ActiveAgentRun
                 $this->handleProcessStoppedWhileWaiting();
             } elseif ($this->lifecycle->isReloading()) {
                 $this->markFinished('failed', null, self::WAITING_EXIT_FAILURE_REASON);
+            } elseif ($this->lifecycle->isSettingReplyMode()) {
+                $this->markFinished('failed', null, self::BUILD_MODE_SWITCH_FAILURE_REASON);
             } else {
                 $this->markFinished('failed', null, $this->lifecycle->unexpectedExitReason($pump));
             }
@@ -512,6 +520,16 @@ class ActiveAgentRun
         $nextReply = array_shift($this->queuedReplies);
 
         try {
+            if ($nextReply->modeId === self::REPLY_BUILD_MODE_ID) {
+                $this->lifecycle->sendFollowUpPromptWithMode($nextReply->body, self::REPLY_BUILD_MODE_ID);
+
+                return;
+            }
+
+            if ($nextReply->modeId !== null) {
+                Log::warning("Ignoring unsupported reply mode_id [{$nextReply->modeId}] for agent run #{$this->runId}.");
+            }
+
             $this->lifecycle->sendFollowUpPrompt($nextReply->body);
         } catch (Throwable) {
             array_unshift($this->queuedReplies, $nextReply);
@@ -576,7 +594,12 @@ class ActiveAgentRun
         $this->reloadAttempted = true;
 
         try {
-            $initialRequestId = $this->launcher->reinitialize($this->acp, $this->acpBinaryPath, $this->worktreeDir);
+            $initialRequestId = $this->launcher->reinitialize(
+                $this->acp,
+                $this->acpBinaryPath,
+                $this->worktreeDir,
+                $this->agentKind->acpArguments(),
+            );
             $this->lifecycle->beginSessionReload($initialRequestId);
         } catch (Throwable) {
             $this->markFinished('failed', null, self::WAITING_EXIT_FAILURE_REASON);

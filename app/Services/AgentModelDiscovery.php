@@ -20,7 +20,7 @@ class AgentModelDiscovery
     public const int MAX_MODELS = 50;
 
     /** @var list<AgentKind> */
-    private const array PROBE_KINDS = [AgentKind::Antigravity, AgentKind::ClaudeCode];
+    private const array PROBE_KINDS = [AgentKind::Antigravity, AgentKind::ClaudeCode, AgentKind::OpenCode];
 
     /** @var array<string, CarbonImmutable> */
     private array $lastAttemptAtByKind = [];

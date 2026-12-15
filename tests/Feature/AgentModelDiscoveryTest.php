@@ -327,3 +327,82 @@ it('learns claude-code models and effort from its ACP config options and sends t
         'capabilities' => ['ask'],
     ]);
 });
+
+it('probes OpenCode and sends discovered models without effort in the next heartbeat', function (): void {
+    $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
+    $configOptions = json_encode([
+        [
+            'id' => 'model',
+            'name' => 'Model',
+            'category' => 'model',
+            'type' => 'select',
+            'currentValue' => 'opencode/big-pickle',
+            'options' => [
+                ['value' => 'opencode/big-pickle', 'name' => 'Big Pickle'],
+                ['value' => 'opencode/grok-code', 'name' => 'Grok Code'],
+            ],
+        ],
+        [
+            'id' => 'mode',
+            'name' => 'Mode',
+            'category' => 'mode',
+            'type' => 'select',
+            'currentValue' => 'gentle-orchestrator',
+            'options' => [
+                ['value' => 'gentle-orchestrator', 'name' => 'gentle-orchestrator'],
+                ['value' => 'build', 'name' => 'build'],
+                ['value' => 'plan', 'name' => 'plan'],
+            ],
+        ],
+    ], JSON_THROW_ON_ERROR);
+
+    $opencodeScript = "#!/bin/sh\n"
+        ."if [ \"\$1\" = \"--version\" ]; then\n"
+        ."  echo '1.19.6'\n"
+        ."  exit 0\n"
+        ."fi\n"
+        ."FAKE_ACP_SCENARIO='success' FAKE_ACP_LOG=".escapeshellarg($this->logFile)
+        .' FAKE_ACP_CONFIG_OPTIONS='.escapeshellarg($configOptions).' '
+        .'exec '.escapeshellarg(PHP_BINARY).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
+    file_put_contents($this->fakeBinDir.'/opencode', $opencodeScript);
+    chmod($this->fakeBinDir.'/opencode', 0755);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::response([
+            'heartbeat_interval' => 15,
+            'jobs' => [],
+        ], 200),
+        'https://keystone.test/api/companion/jobs' => Http::response([
+            'poll_interval' => 3,
+            'jobs' => [],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 2])->assertExitCode(0);
+
+    $heartbeats = collect(Http::recorded())
+        ->map(fn (array $pair): Request => $pair[0])
+        ->filter(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/heartbeat')
+        ->values();
+
+    expect($heartbeats)->toHaveCount(2);
+
+    $secondAgents = collect($heartbeats[1]['agents']);
+    $opencodeAgent = $secondAgents->firstWhere('name', 'opencode');
+
+    expect($opencodeAgent)->toBe([
+        'name' => 'opencode',
+        'version' => '1.19.6',
+        'models' => [
+            ['id' => 'opencode/big-pickle', 'name' => 'Big Pickle'],
+            ['id' => 'opencode/grok-code', 'name' => 'Grok Code'],
+        ],
+        'current_model_id' => 'opencode/big-pickle',
+        'capabilities' => ['ask'],
+    ]);
+
+    $started = collect(($this->readLog)())->where('event', 'started')->values();
+    expect($started)->toHaveCount(1)
+        ->and($started[0]['argv'])->toBe(['acp'])
+        ->and($started[0]['cwd'])->toContain('keystone-model-probe-');
+});
