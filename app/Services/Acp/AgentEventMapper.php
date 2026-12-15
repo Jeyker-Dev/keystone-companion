@@ -35,6 +35,7 @@ class AgentEventMapper
             'agent_thought_chunk' => 'thought',
             'tool_call' => 'tool_call',
             'tool_call_update' => 'tool_call_update',
+            'plan' => 'plan',
             'usage_update' => 'usage',
             'session_info_update' => 'session_info',
             default => null,
