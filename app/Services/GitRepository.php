@@ -12,6 +12,16 @@ class GitRepository
 
     public const int MAX_DIFF_BYTES = 262144;
 
+    /**
+     * Explicit agent configuration paths that must never be committed or diffed as task changes.
+     *
+     * @var list<string>
+     */
+    public const array EXCLUDED_AGENT_PATHS = [
+        '.atl',
+        '.opencode',
+    ];
+
     public function isWorkTree(string $path): bool
     {
         if (! is_dir($path)) {
@@ -50,16 +60,16 @@ class GitRepository
     public function commitAllIfChanged(string $worktreeDir, string $message): bool
     {
         $this->runOrFail(
-            ['git', '-C', $worktreeDir, 'add', '-A'],
+            ['git', '-C', $worktreeDir, 'add', '-A', ...$this->excludePathspecs()],
             "stage changes in [{$worktreeDir}]",
         );
 
-        $status = $this->runOrFail(
-            ['git', '-C', $worktreeDir, 'status', '--porcelain'],
-            "check git status in [{$worktreeDir}]",
+        $staged = $this->runOrFail(
+            ['git', '-C', $worktreeDir, 'diff', '--cached', '--name-only'],
+            "check staged changes in [{$worktreeDir}]",
         );
 
-        if (trim($status->getOutput()) === '') {
+        if (trim($staged->getOutput()) === '') {
             return false;
         }
 
@@ -77,7 +87,7 @@ class GitRepository
     public function diffStat(string $worktreeDir, string $baseCommit): array
     {
         $process = $this->runOrFail(
-            ['git', '-C', $worktreeDir, 'diff', '--numstat', "{$baseCommit}..HEAD"],
+            ['git', '-C', $worktreeDir, 'diff', '--numstat', "{$baseCommit}..HEAD", ...$this->excludePathspecs()],
             "compute diff stat in [{$worktreeDir}]",
         );
 
@@ -119,7 +129,7 @@ class GitRepository
     public function unifiedDiff(string $worktreeDir, string $baseCommit): string
     {
         $process = $this->runOrFail(
-            ['git', '-C', $worktreeDir, 'diff', "{$baseCommit}..HEAD"],
+            ['git', '-C', $worktreeDir, 'diff', "{$baseCommit}..HEAD", ...$this->excludePathspecs()],
             "compute unified diff in [{$worktreeDir}]",
         );
 
@@ -130,6 +140,23 @@ class GitRepository
         }
 
         return mb_strcut($diff, 0, self::MAX_DIFF_BYTES, 'UTF-8');
+    }
+
+    /**
+     * Build pathspec arguments so staging and diff reporting ignore the exact excluded agent directories.
+     *
+     * @return list<string>
+     */
+    private function excludePathspecs(): array
+    {
+        return [
+            '--',
+            '.',
+            ...array_map(
+                static fn (string $path): string => ":(exclude){$path}",
+                self::EXCLUDED_AGENT_PATHS,
+            ),
+        ];
     }
 
     /**
