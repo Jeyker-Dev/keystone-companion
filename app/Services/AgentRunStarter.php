@@ -19,6 +19,7 @@ class AgentRunStarter
         private readonly GitRepository $git,
         private readonly AgentEventMapper $eventMapper,
         private readonly Clock $clock,
+        private readonly WorktreeSetupRunner $worktreeSetup,
     ) {}
 
     public function start(CompanionConfigData $config, CompanionJobData $job): ?ActiveAgentRun
@@ -57,6 +58,12 @@ class AgentRunStarter
         try {
             $baseCommit = $this->git->headCommit($repoPath);
             $this->git->createWorktree($repoPath, $run->branchName, $worktreeDir);
+            $setupCommand = $config->setupFor($run->projectId);
+
+            if ($setupCommand !== null) {
+                $this->worktreeSetup->run($setupCommand, $worktreeDir, $run->id);
+            }
+
             $started = $this->launcher->startAndInitialize($binaryPath, $worktreeDir, $agentKind->acpArguments());
         } catch (Throwable $exception) {
             return $this->failPreLaunch($config, $job->id, $run->id, $exception->getMessage());
