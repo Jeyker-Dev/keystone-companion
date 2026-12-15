@@ -593,6 +593,26 @@ class KeystoneClient
     }
 
     /**
+     * @param  array{status: string, content?: string, sources?: list<int>, failure_reason?: string}  $payload
+     * @return string The run brief status Keystone reports after the finish.
+     */
+    public function finishRunBriefDraft(string $serverUrl, string $token, int $runBriefId, array $payload): string
+    {
+        $response = $this->send(
+            fn (): Response => $this->authenticatedRequest($serverUrl, $token)->post("/api/companion/run-briefs/{$runBriefId}/finish", $payload),
+            "finishing run brief #{$runBriefId}",
+        );
+
+        $this->guardAuthResponse($response);
+
+        if (! $response->successful()) {
+            throw ServerRequestException::fromStatus($response->status(), "finishing run brief #{$runBriefId}");
+        }
+
+        return (string) $response->json('run_brief.status');
+    }
+
+    /**
      * @param  list<array{optionId: string, name: string, kind: string}>  $options
      */
     private function reportPermission(

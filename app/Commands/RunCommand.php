@@ -13,6 +13,7 @@ use App\Exceptions\ServerRequestException;
 use App\Exceptions\UnauthorizedDeviceException;
 use App\Services\ActiveAgentAsk;
 use App\Services\ActiveAgentRun;
+use App\Services\ActiveRunBriefDraft;
 use App\Services\AgentDetector;
 use App\Services\AgentModelDiscovery;
 use App\Services\AgentRunStarter;
@@ -21,6 +22,7 @@ use App\Services\CompanionVersion;
 use App\Services\ConfigStore;
 use App\Services\JobRunner;
 use App\Services\KeystoneClient;
+use App\Services\RunBriefDraftStarter;
 use App\Services\WarmAskSession;
 use Carbon\CarbonImmutable;
 use LaravelZero\Framework\Commands\Command;
@@ -54,6 +56,7 @@ class RunCommand extends Command
         JobRunner $jobRunner,
         AgentRunStarter $agentRunStarter,
         AskAgentStarter $askAgentStarter,
+        RunBriefDraftStarter $runBriefDraftStarter,
         Sleeper $sleeper,
         Clock $clock,
     ): int {
@@ -82,6 +85,7 @@ class RunCommand extends Command
 
         $activeRun = null;
         $activeAsk = null;
+        $activeBriefDraft = null;
         $warmAskSession = null;
         $nextHeartbeatAt = $clock->now();
         $nextJobsPollAt = $clock->now()->addSeconds($jobsPollInterval);
@@ -104,6 +108,10 @@ class RunCommand extends Command
                         $activeAsk->cancelGracefully();
                     }
 
+                    if ($activeBriefDraft instanceof ActiveRunBriefDraft) {
+                        $activeBriefDraft->cancel();
+                    }
+
                     $modelDiscovery->stopProbe();
 
                     if ($warmAskSession instanceof WarmAskSession) {
@@ -111,7 +119,7 @@ class RunCommand extends Command
                         $warmAskSession = null;
                     }
 
-                    if ($activeRun === null && $activeAsk === null) {
+                    if ($activeRun === null && $activeAsk === null && $activeBriefDraft === null) {
                         break;
                     }
                 }
@@ -131,6 +139,7 @@ class RunCommand extends Command
                     } catch (UnauthorizedDeviceException $exception) {
                         $activeRun->cancelGracefully();
                         $activeAsk?->cancelGracefully();
+                        $activeBriefDraft?->cancel();
                         $this->error($exception->getMessage());
 
                         return self::FAILURE;
@@ -150,6 +159,7 @@ class RunCommand extends Command
                     } catch (UnauthorizedDeviceException $exception) {
                         $activeRun?->cancelGracefully();
                         $activeAsk->cancelGracefully();
+                        $activeBriefDraft?->cancel();
                         $this->error($exception->getMessage());
 
                         return self::FAILURE;
@@ -158,7 +168,22 @@ class RunCommand extends Command
                     }
                 }
 
-                if ($this->shouldStop && $activeRun === null && $activeAsk === null) {
+                if ($activeBriefDraft instanceof ActiveRunBriefDraft) {
+                    try {
+                        $activeBriefDraft = $this->tickActiveBriefDraft($activeBriefDraft, $client, $config);
+                    } catch (UnauthorizedDeviceException $exception) {
+                        $activeRun?->cancelGracefully();
+                        $activeAsk?->cancelGracefully();
+                        $activeBriefDraft->cancel();
+                        $this->error($exception->getMessage());
+
+                        return self::FAILURE;
+                    } catch (ServerRequestException $exception) {
+                        $this->warn("Active brief draft sync issue ({$exception->getMessage()}).");
+                    }
+                }
+
+                if ($this->shouldStop && $activeRun === null && $activeAsk === null && $activeBriefDraft === null) {
                     break;
                 }
 
@@ -193,12 +218,14 @@ class RunCommand extends Command
                             client: $client,
                             agentRunStarter: $agentRunStarter,
                             askAgentStarter: $askAgentStarter,
+                            runBriefDraftStarter: $runBriefDraftStarter,
                             jobRunner: $jobRunner,
                             config: $config,
                             version: $version,
                             clock: $clock,
                             activeRun: $activeRun,
                             activeAsk: $activeAsk,
+                            activeBriefDraft: $activeBriefDraft,
                             warmAskSession: $warmAskSession,
                             nextRunPollAt: $nextRunPollAt,
                             nextAskPollAt: $nextAskPollAt,
@@ -207,6 +234,7 @@ class RunCommand extends Command
                     } catch (UnauthorizedDeviceException $exception) {
                         $activeRun?->cancelGracefully();
                         $activeAsk?->cancelGracefully();
+                        $activeBriefDraft?->cancel();
                         $this->error($exception->getMessage());
 
                         return self::FAILURE;
@@ -226,7 +254,7 @@ class RunCommand extends Command
                 $now = $clock->now();
                 $shouldExitWhenIdle = $this->shouldStop || ($maxCycles !== null && $heartbeatCycles >= $maxCycles);
 
-                if ($activeRun === null && $activeAsk === null && ! $shouldExitWhenIdle && $now->gte($nextJobsPollAt)) {
+                if ($activeRun === null && $activeAsk === null && $activeBriefDraft === null && ! $shouldExitWhenIdle && $now->gte($nextJobsPollAt)) {
                     try {
                         $poll = $client->listJobs($config->server, $config->token);
                         $consecutiveJobsPollErrors = 0;
@@ -238,12 +266,14 @@ class RunCommand extends Command
                             client: $client,
                             agentRunStarter: $agentRunStarter,
                             askAgentStarter: $askAgentStarter,
+                            runBriefDraftStarter: $runBriefDraftStarter,
                             jobRunner: $jobRunner,
                             config: $config,
                             version: $version,
                             clock: $clock,
                             activeRun: $activeRun,
                             activeAsk: $activeAsk,
+                            activeBriefDraft: $activeBriefDraft,
                             warmAskSession: $warmAskSession,
                             nextRunPollAt: $nextRunPollAt,
                             nextAskPollAt: $nextAskPollAt,
@@ -261,11 +291,11 @@ class RunCommand extends Command
                     }
                 }
 
-                if ($activeRun === null && $activeAsk === null && ($this->shouldStop || ($maxCycles !== null && $heartbeatCycles >= $maxCycles))) {
+                if ($activeRun === null && $activeAsk === null && $activeBriefDraft === null && ($this->shouldStop || ($maxCycles !== null && $heartbeatCycles >= $maxCycles))) {
                     break;
                 }
 
-                if ($activeRun !== null || $activeAsk !== null || $modelDiscovery->isProbing()) {
+                if ($activeRun !== null || $activeAsk !== null || $activeBriefDraft !== null || $modelDiscovery->isProbing()) {
                     $sleeper->sleepMilliseconds(self::ACTIVE_PUMP_INTERVAL_MILLISECONDS, fn (): bool => $this->shouldStop);
                 } else {
                     $sleepSeconds = $this->computeIdleSleepSeconds(
@@ -299,12 +329,14 @@ class RunCommand extends Command
         KeystoneClient $client,
         AgentRunStarter $agentRunStarter,
         AskAgentStarter $askAgentStarter,
+        RunBriefDraftStarter $runBriefDraftStarter,
         JobRunner $jobRunner,
         CompanionConfigData $config,
         string $version,
         Clock $clock,
         ?ActiveAgentRun &$activeRun,
         ?ActiveAgentAsk &$activeAsk,
+        ?ActiveRunBriefDraft &$activeBriefDraft,
         ?WarmAskSession &$warmAskSession,
         CarbonImmutable &$nextRunPollAt,
         CarbonImmutable &$nextAskPollAt,
@@ -338,6 +370,16 @@ class RunCommand extends Command
                     $nextAskPollAt = $clock->now();
                     $nextAskChunkFlushAt = $clock->now();
                 }
+
+                continue;
+            }
+
+            if ($pendingJob->type === JobType::RunBriefDraft->value) {
+                if ($activeBriefDraft !== null) {
+                    continue;
+                }
+
+                $activeBriefDraft = $this->startRunBriefDraftJob($client, $runBriefDraftStarter, $config, $pendingJob);
 
                 continue;
             }
@@ -487,6 +529,71 @@ class RunCommand extends Command
         $this->line("Started agent run #{$activeRun->runId} on branch {$activeRun->branchName} ({$activeRun->worktreeDir}).");
 
         return $activeRun;
+    }
+
+    private function startRunBriefDraftJob(
+        KeystoneClient $client,
+        RunBriefDraftStarter $starter,
+        CompanionConfigData $config,
+        CompanionJobData $pendingJob,
+    ): ?ActiveRunBriefDraft {
+        $claimedJob = $this->claimJobSafely($client, $config->server, $config->token, $pendingJob);
+
+        if ($claimedJob === null) {
+            return null;
+        }
+
+        $draft = $starter->start($config, $claimedJob);
+
+        if ($draft === null) {
+            $this->warn("Run brief draft job #{$claimedJob->id} failed before launch.");
+
+            return null;
+        }
+
+        $this->line("Started run brief draft #{$draft->runBriefId}.");
+
+        return $draft;
+    }
+
+    private function tickActiveBriefDraft(
+        ActiveRunBriefDraft $draft,
+        KeystoneClient $client,
+        CompanionConfigData $config,
+    ): ?ActiveRunBriefDraft {
+        $draft->pump();
+
+        if (! $draft->isFinished()) {
+            return $draft;
+        }
+
+        $reportedStatus = $draft->finishAndReport($client, $config->server, $config->token);
+        $this->reportBriefDraftOutcome($draft, $reportedStatus);
+
+        return null;
+    }
+
+    private function reportBriefDraftOutcome(ActiveRunBriefDraft $draft, string $reportedStatus): void
+    {
+        if ($reportedStatus === ActiveRunBriefDraft::CLOSED_BY_SERVER) {
+            $this->warn("Run brief #{$draft->runBriefId} was closed on Keystone; dropping the draft.");
+
+            return;
+        }
+
+        if ($reportedStatus === ActiveRunBriefDraft::REJECTED_BY_SERVER) {
+            $this->warn("Keystone rejected the draft for run brief #{$draft->runBriefId}.");
+
+            return;
+        }
+
+        if ($reportedStatus !== $draft->expectedStatusAfterFinish()) {
+            $this->line("Run brief #{$draft->runBriefId} was already {$reportedStatus}; nothing changed.");
+
+            return;
+        }
+
+        $this->line("Reported run brief draft #{$draft->runBriefId}.");
     }
 
     private function startAskAgentJob(
