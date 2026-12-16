@@ -2,6 +2,7 @@
 
 namespace App\Data;
 
+use App\Enums\AgentAuthStatus;
 use App\Enums\AgentCli;
 
 readonly class DetectedAgentData
@@ -19,6 +20,7 @@ readonly class DetectedAgentData
         public ?array $capabilities = null,
         public ?array $efforts = null,
         public ?string $currentEffortId = null,
+        public ?AgentAuthStatus $authStatus = null,
     ) {}
 
     /**
@@ -34,6 +36,7 @@ readonly class DetectedAgentData
             capabilities: $this->capabilities,
             efforts: $this->efforts,
             currentEffortId: $this->currentEffortId,
+            authStatus: $this->authStatus,
         );
     }
 
@@ -50,6 +53,7 @@ readonly class DetectedAgentData
             capabilities: $this->capabilities,
             efforts: $efforts,
             currentEffortId: $currentEffortId,
+            authStatus: $this->authStatus,
         );
     }
 
@@ -62,6 +66,7 @@ readonly class DetectedAgentData
      *     capabilities?: list<string>,
      *     efforts?: list<array{id: string, name: string}>,
      *     current_effort_id?: ?string,
+     *     auth_status?: string,
      * }
      */
     public function toPayload(): array
@@ -89,6 +94,10 @@ readonly class DetectedAgentData
 
         if ($this->capabilities !== null) {
             $payload['capabilities'] = $this->capabilities;
+        }
+
+        if ($this->authStatus !== null) {
+            $payload['auth_status'] = $this->authStatus->value;
         }
 
         return $payload;

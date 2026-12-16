@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Data\DetectedAgentData;
+use App\Enums\AgentAuthStatus;
 use App\Enums\AgentCli;
 use App\Enums\AgentKind;
 use Symfony\Component\Process\Exception\ProcessFailedException;
@@ -14,6 +15,11 @@ class AgentDetector
     public const float PROCESS_TIMEOUT_SECONDS = 3.0;
 
     private const int MAX_VERSION_LENGTH = 60;
+
+    private const int AUTH_STATUS_CACHE_SECONDS = 300;
+
+    /** @var array<string, array{status: ?AgentAuthStatus, checkedAt: int}> */
+    private array $authStatusCache = [];
 
     public function __construct(
         private readonly ?string $pathOverride = null,
@@ -33,11 +39,74 @@ class AgentDetector
             $version = $this->detectCliVersion($cli, $searchPath);
 
             if ($version !== null) {
-                $detected[] = new DetectedAgentData($cli, $version, capabilities: $this->askCapabilitiesFor($cli));
+                $detected[] = new DetectedAgentData(
+                    $cli,
+                    $version,
+                    capabilities: $this->askCapabilitiesFor($cli),
+                    authStatus: $this->authStatusFor($cli),
+                );
             }
         }
 
         return $detected;
+    }
+
+    private function authStatusFor(AgentCli $cli): ?AgentAuthStatus
+    {
+        if ($cli->authStatusArguments() === null) {
+            return null;
+        }
+
+        $now = time();
+        $cached = $this->authStatusCache[$cli->value] ?? null;
+
+        if ($cached !== null && $now - $cached['checkedAt'] < self::AUTH_STATUS_CACHE_SECONDS) {
+            return $cached['status'];
+        }
+
+        $executablePath = $this->findFirstExecutable($cli->candidateBinaries());
+        $status = $executablePath === null ? null : $this->readAuthStatus($cli, $executablePath);
+
+        $this->authStatusCache[$cli->value] = ['status' => $status, 'checkedAt' => $now];
+
+        return $status;
+    }
+
+    private function readAuthStatus(AgentCli $cli, string $executablePath): ?AgentAuthStatus
+    {
+        $process = new Process([$executablePath, ...$cli->authStatusArguments()]);
+        $process->setTimeout(self::PROCESS_TIMEOUT_SECONDS);
+
+        try {
+            $process->run();
+        } catch (ProcessTimedOutException|ProcessFailedException) {
+            return null;
+        }
+
+        return $this->parseAuthStatus($cli, trim($process->getOutput()."\n".$process->getErrorOutput()));
+    }
+
+    private function parseAuthStatus(AgentCli $cli, string $output): ?AgentAuthStatus
+    {
+        if ($cli === AgentCli::ClaudeCode) {
+            $decoded = json_decode($output, true);
+
+            if (! is_array($decoded) || ! is_bool($decoded['loggedIn'] ?? null)) {
+                return null;
+            }
+
+            return $decoded['loggedIn'] ? AgentAuthStatus::SignedIn : AgentAuthStatus::SignedOut;
+        }
+
+        if ($cli === AgentCli::Codex) {
+            if (str_contains($output, 'Not logged in')) {
+                return AgentAuthStatus::SignedOut;
+            }
+
+            return str_contains($output, 'Logged in using') ? AgentAuthStatus::SignedIn : null;
+        }
+
+        return null;
     }
 
     /**

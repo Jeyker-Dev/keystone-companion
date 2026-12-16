@@ -22,6 +22,20 @@ enum AgentCli: string
     }
 
     /**
+     * Arguments of the CLI's own read-only sign-in status command, or null when the CLI has none.
+     *
+     * @return list<string>|null
+     */
+    public function authStatusArguments(): ?array
+    {
+        return match ($this) {
+            self::ClaudeCode => ['auth', 'status'],
+            self::Codex => ['login', 'status'],
+            self::GeminiCli, self::Antigravity, self::OpenCode => null,
+        };
+    }
+
+    /**
      * Allowlisted executable names checked for this agent CLI.
      *
      * @return list<string>
