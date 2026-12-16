@@ -6,6 +6,10 @@ class AgentEventMapper
 {
     public const int MAX_EVENT_PAYLOAD_BYTES = 32768;
 
+    public const int MAX_PLAN_ENTRIES = 100;
+
+    public const int MAX_PLAN_ENTRY_CONTENT_BYTES = 200;
+
     private const int SUMMARY_TRUNCATE_BYTES = 16384;
 
     private const int STRING_SHRINK_STEP_DIVISOR = 2;
@@ -53,6 +57,10 @@ class AgentEventMapper
             if (is_string($contentText)) {
                 $payload['text'] = $contentText;
             }
+        }
+
+        if ($mappedType === 'plan') {
+            $payload = $this->boundPlanPayload($payload);
         }
 
         return [
@@ -130,6 +138,40 @@ class AgentEventMapper
         }
 
         return $paths;
+    }
+
+    /**
+     * Keep a plan's entries within the event limit so the plan is not reduced to a summary.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function boundPlanPayload(array $payload): array
+    {
+        if (! is_array($payload['entries'] ?? null)) {
+            return $payload;
+        }
+
+        $entries = [];
+        $truncated = count($payload['entries']) > self::MAX_PLAN_ENTRIES;
+
+        foreach (array_slice($payload['entries'], 0, self::MAX_PLAN_ENTRIES) as $entry) {
+            if (is_array($entry) && is_string($entry['content'] ?? null)
+                && strlen($entry['content']) > self::MAX_PLAN_ENTRY_CONTENT_BYTES) {
+                $entry['content'] = mb_strcut($entry['content'], 0, self::MAX_PLAN_ENTRY_CONTENT_BYTES, 'UTF-8');
+                $truncated = true;
+            }
+
+            $entries[] = $entry;
+        }
+
+        $payload['entries'] = $entries;
+
+        if ($truncated) {
+            $payload['truncated'] = true;
+        }
+
+        return $payload;
     }
 
     /**

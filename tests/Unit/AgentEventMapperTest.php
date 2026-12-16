@@ -37,3 +37,23 @@ it('still maps usage updates after adding plan events (regression)', function ()
         'payload' => ['used' => 1200, 'size' => 200000],
     ]);
 });
+
+it('keeps the plan entries of an oversized plan instead of collapsing it to a summary', function (): void {
+    $entries = [];
+
+    for ($index = 0; $index < 300; $index++) {
+        $entries[] = ['content' => 'Step '.$index.' '.str_repeat('x', 300), 'priority' => 'medium', 'status' => 'pending'];
+    }
+
+    $mapped = (new AgentEventMapper)->mapSessionUpdate([
+        'sessionId' => 'session-1',
+        'update' => ['sessionUpdate' => 'plan', 'entries' => $entries],
+    ]);
+
+    expect($mapped['type'])->toBe('plan')
+        ->and($mapped['payload'])->toHaveKey('entries')
+        ->and(count($mapped['payload']['entries']))->toBeGreaterThan(0)
+        ->and(count($mapped['payload']['entries']))->toBeLessThanOrEqual(AgentEventMapper::MAX_PLAN_ENTRIES)
+        ->and(strlen(json_encode($mapped['payload'])))->toBeLessThanOrEqual(AgentEventMapper::MAX_EVENT_PAYLOAD_BYTES)
+        ->and($mapped['payload']['truncated'] ?? false)->toBeTrue();
+});
