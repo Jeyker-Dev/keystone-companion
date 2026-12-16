@@ -406,3 +406,85 @@ it('probes OpenCode and sends discovered models without effort in the next heart
         ->and($started[0]['argv'])->toBe(['acp'])
         ->and($started[0]['cwd'])->toContain('keystone-model-probe-');
 });
+
+it('learns codex models from the model config option and effort from reasoning_effort, not the combined models list', function (): void {
+    file_put_contents($this->fakeBinDir.'/codex', "#!/bin/sh\necho 'codex-cli 0.177.4'\nexit 0\n");
+    chmod($this->fakeBinDir.'/codex', 0755);
+
+    $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
+    $combinedModels = json_encode([
+        'currentModelId' => 'gpt-6-luna[medium]',
+        'availableModels' => [
+            ['modelId' => 'gpt-6-luna[low]', 'name' => '6 Luna low'],
+            ['modelId' => 'gpt-6-luna[medium]', 'name' => '6 Luna medium'],
+        ],
+    ], JSON_THROW_ON_ERROR);
+    $configOptions = json_encode([
+        [
+            'id' => 'model',
+            'name' => 'Model',
+            'category' => 'model',
+            'type' => 'select',
+            'currentValue' => 'gpt-6-luna',
+            'options' => [
+                ['value' => 'gpt-6-luna', 'name' => '6 Luna'],
+                ['value' => 'gpt-5.6-luna', 'name' => '5.6 Luna'],
+            ],
+        ],
+        [
+            'id' => 'reasoning_effort',
+            'name' => 'Reasoning effort',
+            'category' => 'thought_level',
+            'type' => 'select',
+            'currentValue' => 'medium',
+            'options' => [
+                ['value' => 'low', 'name' => 'Low'],
+                ['value' => 'medium', 'name' => 'Medium'],
+                ['value' => 'high', 'name' => 'High'],
+            ],
+        ],
+    ], JSON_THROW_ON_ERROR);
+
+    $adapterScript = "#!/bin/sh\n"
+        ."FAKE_ACP_SCENARIO='success' FAKE_ACP_LOG=".escapeshellarg($this->logFile)
+        .' FAKE_ACP_MODELS='.escapeshellarg($combinedModels)
+        .' FAKE_ACP_CONFIG_OPTIONS='.escapeshellarg($configOptions).' '
+        .'exec '.escapeshellarg(PHP_BINARY).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
+    file_put_contents($this->fakeBinDir.'/codex-acp', $adapterScript);
+    chmod($this->fakeBinDir.'/codex-acp', 0755);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::response([
+            'heartbeat_interval' => 15,
+            'jobs' => [],
+        ], 200),
+        'https://keystone.test/api/companion/jobs' => Http::response([
+            'poll_interval' => 3,
+            'jobs' => [],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 3])->assertExitCode(0);
+
+    $heartbeats = collect(Http::recorded())
+        ->map(fn (array $pair): Request => $pair[0])
+        ->filter(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/heartbeat')
+        ->values();
+
+    expect($heartbeats->last()['agents'])->toContain([
+        'name' => AgentCli::Codex->value,
+        'version' => '0.177.4',
+        'models' => [
+            ['id' => 'gpt-6-luna', 'name' => '6 Luna'],
+            ['id' => 'gpt-5.6-luna', 'name' => '5.6 Luna'],
+        ],
+        'current_model_id' => 'gpt-6-luna',
+        'efforts' => [
+            ['id' => 'low', 'name' => 'Low'],
+            ['id' => 'medium', 'name' => 'Medium'],
+            ['id' => 'high', 'name' => 'High'],
+        ],
+        'current_effort_id' => 'medium',
+        'capabilities' => ['ask'],
+    ]);
+});

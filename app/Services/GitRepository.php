@@ -20,6 +20,7 @@ class GitRepository
     public const array EXCLUDED_AGENT_PATHS = [
         '.atl',
         '.opencode',
+        '.codex',
     ];
 
     public function isWorkTree(string $path): bool

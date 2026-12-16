@@ -434,7 +434,7 @@ class AcpSessionLifecycle
         }
 
         if ($this->requestedEffortId !== null && $this->agentKind->supportsEffort()) {
-            $selections[] = ['selection' => 'effort', 'value' => $this->requestedEffortId];
+            $selections[] = ['selection' => $this->agentKind->effortConfigId(), 'value' => $this->requestedEffortId];
         }
 
         return $selections;

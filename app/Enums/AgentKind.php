@@ -7,6 +7,7 @@ enum AgentKind: string
     case Antigravity = 'antigravity';
     case ClaudeCode = 'claude-code';
     case OpenCode = 'opencode';
+    case Codex = 'codex';
 
     public function toAgentCli(): AgentCli
     {
@@ -14,6 +15,7 @@ enum AgentKind: string
             self::Antigravity => AgentCli::Antigravity,
             self::ClaudeCode => AgentCli::ClaudeCode,
             self::OpenCode => AgentCli::OpenCode,
+            self::Codex => AgentCli::Codex,
         };
     }
 
@@ -26,7 +28,7 @@ enum AgentKind: string
     {
         return match ($this) {
             self::Antigravity, self::OpenCode => false,
-            self::ClaudeCode => true,
+            self::ClaudeCode, self::Codex => true,
         };
     }
 
@@ -50,6 +52,7 @@ enum AgentKind: string
         return match ($this) {
             self::Antigravity, self::OpenCode => $this->toAgentCli()->candidateBinaries(),
             self::ClaudeCode => ['claude-agent-acp'],
+            self::Codex => ['codex-acp'],
         };
     }
 
@@ -62,6 +65,7 @@ enum AgentKind: string
             self::Antigravity => ['acp', '--disable-telemetry'],
             self::ClaudeCode => [],
             self::OpenCode => ['acp'],
+            self::Codex => [],
         };
     }
 
@@ -71,6 +75,7 @@ enum AgentKind: string
             self::Antigravity => 'Antigravity CLI binary was not found on PATH.',
             self::ClaudeCode => 'Claude Code ACP adapter (claude-agent-acp) was not found on PATH.',
             self::OpenCode => 'OpenCode CLI binary was not found on PATH.',
+            self::Codex => 'Codex ACP adapter (codex-acp) was not found on PATH.',
         };
     }
 
@@ -82,6 +87,7 @@ enum AgentKind: string
         return match ($this) {
             self::Antigravity, self::OpenCode => 'plan',
             self::ClaudeCode => 'default',
+            self::Codex => 'read-only',
         };
     }
 
@@ -93,6 +99,18 @@ enum AgentKind: string
         return match ($this) {
             self::Antigravity, self::ClaudeCode => 'accept-edits',
             self::OpenCode => 'plan',
+            self::Codex => 'workspace-write',
+        };
+    }
+
+    /**
+     * Config option id that carries the reasoning effort for this agent.
+     */
+    public function effortConfigId(): string
+    {
+        return match ($this) {
+            self::Codex => 'reasoning_effort',
+            self::ClaudeCode, self::Antigravity, self::OpenCode => 'effort',
         };
     }
 }

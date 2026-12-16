@@ -2000,3 +2000,76 @@ it('ignores and logs an unknown reply mode_id without applying set_mode or stopp
     Log::shouldHaveReceived('warning')->once();
     Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/805/finish');
 });
+
+it('starts a Codex run with codex-acp and sets the workspace-write mode without plan', function (): void {
+    $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
+    $script = "#!/bin/sh\n"
+        .'FAKE_ACP_SCENARIO=\'success\' FAKE_ACP_LOG='.escapeshellarg($this->logFile).' '
+        .'exec '.escapeshellarg(PHP_BINARY).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
+    file_put_contents($this->fakeBinDir.'/codex-acp', $script);
+    chmod($this->fakeBinDir.'/codex-acp', 0755);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 131, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 802], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/131/claim' => Http::response([
+            'job' => ['id' => 131, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 802], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/802' => Http::response([
+            'run' => [
+                'id' => 802,
+                'agent' => 'codex',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-802',
+                'prompt' => 'Create the file',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/802/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/802/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/802/waiting' => Http::response([
+            'run' => ['id' => 802, 'status' => 'waiting_for_user', 'waiting_since' => '2026-12-14T20:00:01+00:00'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/802/replies' => Http::response([
+            'cancel_requested' => true,
+            'replies' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/802/finish' => Http::response([
+            'run' => ['id' => 802, 'status' => 'cancelled'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/131/fail' => Http::response([
+            'job' => ['id' => 131, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $logEntries = readAcpLog($this->logFile);
+    $started = collect($logEntries)->firstWhere('event', 'started');
+    $receivedMethods = collect($logEntries)
+        ->where('event', 'received')
+        ->pluck('message.method')
+        ->filter()
+        ->values()
+        ->all();
+    $setModeMessage = collect($logEntries)
+        ->where('event', 'received')
+        ->first(fn (array $entry): bool => ($entry['message']['method'] ?? null) === 'session/set_mode');
+
+    expect($started['argv'])->toBe([])
+        ->and($receivedMethods)->toBe(['initialize', 'session/new', 'session/set_mode', 'session/prompt'])
+        ->and($setModeMessage['message']['params']['modeId'])->toBe('workspace-write');
+});

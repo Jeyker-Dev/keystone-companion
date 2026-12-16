@@ -20,7 +20,7 @@ class AgentModelDiscovery
     public const int MAX_MODELS = 50;
 
     /** @var list<AgentKind> */
-    private const array PROBE_KINDS = [AgentKind::Antigravity, AgentKind::ClaudeCode, AgentKind::OpenCode];
+    private const array PROBE_KINDS = [AgentKind::Antigravity, AgentKind::ClaudeCode, AgentKind::OpenCode, AgentKind::Codex];
 
     /** @var array<string, CarbonImmutable> */
     private array $lastAttemptAtByKind = [];
@@ -239,10 +239,10 @@ class AgentModelDiscovery
     private function extractFromSessionResult(AgentKind $kind, array $result): void
     {
         $legacy = $this->parseLegacyModels($result['models'] ?? null);
-        $options = $this->parseConfigOptions($result['configOptions'] ?? null);
+        $options = $this->parseConfigOptions($result['configOptions'] ?? null, $kind->effortConfigId());
 
-        $models = $legacy['models'] ?? $options['models'];
-        $currentModelId = $legacy['models'] !== null ? $legacy['currentModelId'] : $options['currentModelId'];
+        $models = $options['models'] ?? $legacy['models'];
+        $currentModelId = $options['models'] !== null ? $options['currentModelId'] : $legacy['currentModelId'];
 
         if ($models === null && $options['efforts'] === null) {
             return;
@@ -289,7 +289,7 @@ class AgentModelDiscovery
     /**
      * @return array{models: list<array{id: string, name: string}>|null, currentModelId: string|null, efforts: list<array{id: string, name: string}>|null, currentEffortId: string|null}
      */
-    private function parseConfigOptions(mixed $configOptions): array
+    private function parseConfigOptions(mixed $configOptions, string $effortConfigId): array
     {
         $parsed = ['models' => null, 'currentModelId' => null, 'efforts' => null, 'currentEffortId' => null];
 
@@ -319,7 +319,7 @@ class AgentModelDiscovery
                 $parsed['currentModelId'] = $this->validCurrent($option['currentValue'] ?? null, $normalized);
             }
 
-            if (($option['id'] ?? null) === 'effort') {
+            if (($option['id'] ?? null) === $effortConfigId) {
                 $parsed['efforts'] = $normalized;
                 $parsed['currentEffortId'] = $this->validCurrent($option['currentValue'] ?? null, $normalized);
             }

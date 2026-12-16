@@ -36,8 +36,8 @@ class AgentRunStarter
 
         $agentKind = AgentKind::tryFrom($run->agent);
 
-        if ($agentKind !== AgentKind::Antigravity && $agentKind !== AgentKind::OpenCode) {
-            return $this->failPreLaunch($config, $job->id, $run->id, "Unsupported agent [{$run->agent}]. Only Antigravity and OpenCode are supported.");
+        if (! in_array($agentKind, [AgentKind::Antigravity, AgentKind::OpenCode, AgentKind::Codex], true)) {
+            return $this->failPreLaunch($config, $job->id, $run->id, "Unsupported agent [{$run->agent}]. Only Antigravity, OpenCode and Codex are supported.");
         }
 
         $binaryPath = $this->launcher->findAllowlistedBinary($agentKind);
