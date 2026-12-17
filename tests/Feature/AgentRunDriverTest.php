@@ -473,7 +473,7 @@ it('fails pre-launch when an unsupported agent is requested without spawning a p
         'https://keystone.test/api/companion/runs/59' => Http::response([
             'run' => [
                 'id' => 59,
-                'agent' => 'claude-code',
+                'agent' => 'gemini-cli',
                 'status' => 'pending',
                 'project_id' => 7,
                 'branch_name' => 'keystone/run-59',
@@ -2072,4 +2072,77 @@ it('starts a Codex run with codex-acp and sets the workspace-write mode without 
     expect($started['argv'])->toBe([])
         ->and($receivedMethods)->toBe(['initialize', 'session/new', 'session/set_mode', 'session/prompt'])
         ->and($setModeMessage['message']['params']['modeId'])->toBe('workspace-write');
+});
+
+it('starts a Claude Code run with claude-agent-acp and sets the accept-edits mode without plan', function (): void {
+    $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
+    $script = "#!/bin/sh\n"
+        .'FAKE_ACP_SCENARIO=\'success\' FAKE_ACP_LOG='.escapeshellarg($this->logFile).' '
+        .'exec '.escapeshellarg(PHP_BINARY).' '.escapeshellarg((string) $fixture)." \"\$@\"\n";
+    file_put_contents($this->fakeBinDir.'/claude-agent-acp', $script);
+    chmod($this->fakeBinDir.'/claude-agent-acp', 0755);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 141, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 811], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/141/claim' => Http::response([
+            'job' => ['id' => 141, 'type' => 'agent_run', 'payload' => ['agent_run_id' => 811], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/811' => Http::response([
+            'run' => [
+                'id' => 811,
+                'agent' => 'claude-code',
+                'status' => 'pending',
+                'project_id' => 7,
+                'branch_name' => 'keystone/run-811',
+                'prompt' => 'Create the file',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/runs/811/events' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'run_status' => 'running',
+        ], 201),
+        'https://keystone.test/api/companion/runs/811/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/811/waiting' => Http::response([
+            'run' => ['id' => 811, 'status' => 'waiting_for_user', 'waiting_since' => '2026-12-14T20:00:01+00:00'],
+        ], 200),
+        'https://keystone.test/api/companion/runs/811/replies' => Http::response([
+            'cancel_requested' => true,
+            'replies' => [],
+        ], 200),
+        'https://keystone.test/api/companion/runs/811/finish' => Http::response([
+            'run' => ['id' => 811, 'status' => 'cancelled'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/141/fail' => Http::response([
+            'job' => ['id' => 141, 'status' => 'failed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    $logEntries = readAcpLog($this->logFile);
+    $started = collect($logEntries)->firstWhere('event', 'started');
+    $receivedMethods = collect($logEntries)
+        ->where('event', 'received')
+        ->pluck('message.method')
+        ->filter()
+        ->values()
+        ->all();
+    $setModeMessage = collect($logEntries)
+        ->where('event', 'received')
+        ->first(fn (array $entry): bool => ($entry['message']['method'] ?? null) === 'session/set_mode');
+
+    expect($started['argv'])->toBe([])
+        ->and($receivedMethods)->toBe(['initialize', 'session/new', 'session/set_mode', 'session/prompt'])
+        ->and($setModeMessage['message']['params']['modeId'])->toBe('acceptEdits');
 });

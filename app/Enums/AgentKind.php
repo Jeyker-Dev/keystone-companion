@@ -97,7 +97,8 @@ enum AgentKind: string
     public function runStartModeId(): string
     {
         return match ($this) {
-            self::Antigravity, self::ClaudeCode => 'accept-edits',
+            self::Antigravity => 'accept-edits',
+            self::ClaudeCode => 'acceptEdits',
             self::OpenCode => 'plan',
             self::Codex => 'workspace-write',
         };

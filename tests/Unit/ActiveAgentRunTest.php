@@ -373,7 +373,7 @@ it('still sets mode accept-edits for an Antigravity run (regression)', function 
         ]);
 });
 
-it('still sets accept-edits for Claude Code runs and default for Claude Code ask (regression)', function (): void {
+it('still sets acceptEdits for Claude Code runs and default for Claude Code ask (regression)', function (): void {
     $clock = new class implements Clock
     {
         public function now(): CarbonImmutable
@@ -445,11 +445,11 @@ it('still sets accept-edits for Claude Code runs and default for Claude Code ask
     $run->pump('https://keystone.test', 'kc_token');
     $run->pump('https://keystone.test', 'kc_token');
 
-    expect(AgentKind::ClaudeCode->runStartModeId())->toBe('accept-edits')
+    expect(AgentKind::ClaudeCode->runStartModeId())->toBe('acceptEdits')
         ->and(AgentKind::ClaudeCode->requiredModeId())->toBe('default')
         ->and($acp->sentRequests[1])->toBe([
             'method' => 'session/set_mode',
-            'params' => ['sessionId' => 'sess-504', 'modeId' => 'accept-edits'],
+            'params' => ['sessionId' => 'sess-504', 'modeId' => 'acceptEdits'],
         ]);
 });
 
