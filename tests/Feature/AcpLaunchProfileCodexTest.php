@@ -22,9 +22,9 @@ it('defines the Codex ACP launch profile through the codex-acp adapter', functio
         ->and(AgentKind::Codex->missingBinaryMessage())->toBe('Codex ACP adapter (codex-acp) was not found on PATH.');
 });
 
-it('starts Codex asks in read-only and runs in workspace-write, never plan', function (): void {
+it('starts Codex asks in read-only and runs in auto, never plan', function (): void {
     expect(AgentKind::Codex->requiredModeId())->toBe('read-only')
-        ->and(AgentKind::Codex->runStartModeId())->toBe('workspace-write');
+        ->and(AgentKind::Codex->runStartModeId())->toBe('auto');
 });
 
 it('supports Codex reasoning effort through the reasoning_effort config option', function (): void {

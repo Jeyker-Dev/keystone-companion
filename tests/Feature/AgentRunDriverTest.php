@@ -2001,7 +2001,7 @@ it('ignores and logs an unknown reply mode_id without applying set_mode or stopp
     Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/runs/805/finish');
 });
 
-it('starts a Codex run with codex-acp and sets the workspace-write mode without plan', function (): void {
+it('starts a Codex run with codex-acp and sets the auto mode without plan', function (): void {
     $fixture = realpath(__DIR__.'/../Fixtures/fake-acp-agent.php');
     $script = "#!/bin/sh\n"
         .'FAKE_ACP_SCENARIO=\'success\' FAKE_ACP_LOG='.escapeshellarg($this->logFile).' '
@@ -2070,8 +2070,8 @@ it('starts a Codex run with codex-acp and sets the workspace-write mode without 
         ->first(fn (array $entry): bool => ($entry['message']['method'] ?? null) === 'session/set_mode');
 
     expect($started['argv'])->toBe([])
-        ->and($receivedMethods)->toBe(['initialize', 'session/new', 'session/set_mode', 'session/prompt'])
-        ->and($setModeMessage['message']['params']['modeId'])->toBe('workspace-write');
+        ->and($receivedMethods)->toBe(['initialize', 'session/new', 'session/set_mode', 'session/set_config_option', 'session/prompt'])
+        ->and($setModeMessage['message']['params']['modeId'])->toBe('auto');
 });
 
 it('starts a Claude Code run with claude-agent-acp and sets the accept-edits mode without plan', function (): void {

@@ -92,6 +92,17 @@ enum AgentKind: string
     }
 
     /**
+     * Model the companion selects when the user did not pick one. Codex's adapter defaults to a model a ChatGPT account may not access.
+     */
+    public function defaultModelId(): ?string
+    {
+        return match ($this) {
+            self::Codex => 'codex-auto-review',
+            default => null,
+        };
+    }
+
+    /**
      * Session mode the companion sets when starting an agent run.
      */
     public function runStartModeId(): string
@@ -100,7 +111,7 @@ enum AgentKind: string
             self::Antigravity => 'accept-edits',
             self::ClaudeCode => 'acceptEdits',
             self::OpenCode => 'plan',
-            self::Codex => 'workspace-write',
+            self::Codex => 'auto',
         };
     }
 

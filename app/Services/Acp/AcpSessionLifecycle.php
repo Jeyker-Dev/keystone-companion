@@ -429,8 +429,10 @@ class AcpSessionLifecycle
     {
         $selections = [];
 
-        if ($this->requestedModelId !== null && $this->requestedModelId !== '') {
-            $selections[] = ['selection' => 'model', 'value' => $this->requestedModelId];
+        $modelId = $this->requestedModelId ?? $this->agentKind->defaultModelId();
+
+        if ($modelId !== null && $modelId !== '') {
+            $selections[] = ['selection' => 'model', 'value' => $modelId];
         }
 
         if ($this->requestedEffortId !== null && $this->agentKind->supportsEffort()) {
