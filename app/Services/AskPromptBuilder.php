@@ -10,6 +10,8 @@ class AskPromptBuilder
 
     private const string TRUNCATION_SUFFIX = "\n...(truncated)";
 
+    private const string PLAN_FENCE_TAG = 'keystone-plan';
+
     public function build(CompanionAskDetailData $ask): string
     {
         $sections = [
@@ -30,6 +32,10 @@ class AskPromptBuilder
             $sections[] = "## Conversation History\n\n".implode("\n\n", $historyLines);
         }
 
+        if ($ask->taskId !== null) {
+            $sections[] = $this->planSection($ask->planSteps);
+        }
+
         $sections[] = "## Question\n\n".trim($ask->question);
 
         return implode("\n\n", $sections);
@@ -37,7 +43,40 @@ class AskPromptBuilder
 
     public function buildFollowUp(CompanionAskDetailData $ask): string
     {
-        return trim($ask->question);
+        $question = trim($ask->question);
+
+        if ($ask->taskId === null) {
+            return $question;
+        }
+
+        return implode("\n\n", [
+            $this->planSection($ask->planSteps),
+            "## Question\n\n".$question,
+        ]);
+    }
+
+    /**
+     * @param  list<string>  $planSteps
+     */
+    private function planSection(array $planSteps): string
+    {
+        $stepLines = array_map(static fn (string $title): string => '- '.$title, $planSteps);
+        $currentSteps = $stepLines === [] ? '(none)' : implode("\n", $stepLines);
+
+        return implode("\n", [
+            '## Task Plan',
+            'This conversation is about a task. If a decision in this conversation changes the task plan, end your reply with a `'.self::PLAN_FENCE_TAG.'` fenced JSON block that lists only the changed steps.',
+            'Use an existing step title exactly as written below to update that step. Use a new title to add a step. Copy titles character for character; do not translate them.',
+            'Allowed status values: `pending`, `in_progress`, `completed`. Do not write anything after the closing fence. If the plan did not change, do not include the block.',
+            "Current plan steps:\n".$currentSteps,
+            '```'.self::PLAN_FENCE_TAG,
+            '{',
+            '  "steps": [',
+            '    {"title": "Exact step title", "status": "completed"}',
+            '  ]',
+            '}',
+            '```',
+        ]);
     }
 
     private function compactProjectContext(string $rawContext): string

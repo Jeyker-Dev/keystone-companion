@@ -494,6 +494,14 @@ class KeystoneClient
         }
 
         $previousAssistantMessageId = $ask['previous_assistant_message_id'] ?? null;
+        $taskId = $ask['task_id'] ?? null;
+
+        $planSteps = [];
+        foreach (is_array($ask['plan_steps'] ?? null) ? $ask['plan_steps'] : [] as $step) {
+            if (is_string($step) && trim($step) !== '') {
+                $planSteps[] = trim($step);
+            }
+        }
 
         return new CompanionAskDetailData(
             id: (int) $ask['id'],
@@ -506,6 +514,8 @@ class KeystoneClient
             previousAssistantMessageId: is_numeric($previousAssistantMessageId) && (int) $previousAssistantMessageId > 0
                 ? (int) $previousAssistantMessageId
                 : null,
+            taskId: is_numeric($taskId) && (int) $taskId > 0 ? (int) $taskId : null,
+            planSteps: $planSteps,
         );
     }
 
