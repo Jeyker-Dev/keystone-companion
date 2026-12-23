@@ -1,8 +1,12 @@
 <?php
 
 use App\Contracts\ProcessRunner;
+use App\Contracts\ReleaseSource;
 use App\Contracts\ServiceManager;
+use App\Data\CompanionConfigData;
 use App\Data\ProcessResultData;
+use App\Data\ReleaseData;
+use App\Services\CompanionVersion;
 use App\Services\Service\SystemdUserServiceManager;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
@@ -24,6 +28,21 @@ uses(TestCase::class)
             ServiceManager::class,
             new SystemdUserServiceManager($fakeRunner, sys_get_temp_dir().'/keystone-companion-unmocked-unit-'.bin2hex(random_bytes(4)).'.service'),
         );
+
+        $this->isolatedDataDir = createTempTestDir('keystone-companion-test-data');
+        putenv(CompanionConfigData::DATA_DIR_ENV_KEY.'='.$this->isolatedDataDir);
+
+        $this->app->instance(ReleaseSource::class, new class implements ReleaseSource
+        {
+            public function latest(): ReleaseData
+            {
+                return new ReleaseData(CompanionVersion::current(), 'https://downloads.test/phar', 'https://downloads.test/sha');
+            }
+        });
+    })
+    ->afterEach(function (): void {
+        putenv(CompanionConfigData::DATA_DIR_ENV_KEY);
+        removeTempTestDir($this->isolatedDataDir ?? null);
     })
     ->in('Feature', 'Unit');
 

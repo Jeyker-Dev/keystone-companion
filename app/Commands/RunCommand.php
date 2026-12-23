@@ -23,6 +23,7 @@ use App\Services\ConfigStore;
 use App\Services\JobRunner;
 use App\Services\KeystoneClient;
 use App\Services\RunBriefDraftStarter;
+use App\Services\Update\RunningJobMarker;
 use App\Services\WarmAskSession;
 use Carbon\CarbonImmutable;
 use LaravelZero\Framework\Commands\Command;
@@ -59,6 +60,7 @@ class RunCommand extends Command
         RunBriefDraftStarter $runBriefDraftStarter,
         Sleeper $sleeper,
         Clock $clock,
+        RunningJobMarker $runningJobMarker,
     ): int {
         $config = $configStore->load();
 
@@ -294,6 +296,8 @@ class RunCommand extends Command
                 if ($activeRun === null && $activeAsk === null && $activeBriefDraft === null && ($this->shouldStop || ($maxCycles !== null && $heartbeatCycles >= $maxCycles))) {
                     break;
                 }
+
+                $runningJobMarker->sync($activeRun !== null || $activeAsk !== null || $activeBriefDraft !== null);
 
                 if ($activeRun !== null || $activeAsk !== null || $activeBriefDraft !== null || $modelDiscovery->isProbing()) {
                     $sleeper->sleepMilliseconds(self::ACTIVE_PUMP_INTERVAL_MILLISECONDS, fn (): bool => $this->shouldStop);

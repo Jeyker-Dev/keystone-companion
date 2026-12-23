@@ -3,7 +3,9 @@
 namespace App\Providers;
 
 use App\Contracts\Clock;
+use App\Contracts\InstalledBinary;
 use App\Contracts\ProcessRunner;
+use App\Contracts\ReleaseSource;
 use App\Contracts\ServiceManager;
 use App\Contracts\Sleeper;
 use App\Contracts\Terminal;
@@ -16,6 +18,8 @@ use App\Services\SymfonyProcessRunner;
 use App\Services\SystemClock;
 use App\Services\SystemSleeper;
 use App\Services\SystemTerminal;
+use App\Services\Update\GitHubReleaseSource;
+use App\Services\Update\PharInstalledBinary;
 use App\Services\WorktreeSetupRunner;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Support\ServiceProvider;
@@ -31,6 +35,8 @@ class AppServiceProvider extends ServiceProvider
     {
         $this->app->singleton(HttpFactory::class, static fn (): HttpFactory => new HttpFactory);
         $this->app->singleton(ConfigStore::class);
+        $this->app->singleton(ReleaseSource::class, GitHubReleaseSource::class);
+        $this->app->singleton(InstalledBinary::class, PharInstalledBinary::class);
         $this->app->singleton(WorktreeSetupRunner::class);
         $this->app->singleton(AgentDetector::class);
         $this->app->singleton(AgentModelDiscovery::class);

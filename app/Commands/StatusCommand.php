@@ -2,10 +2,13 @@
 
 namespace App\Commands;
 
+use App\Contracts\ReleaseSource;
 use App\Contracts\ServiceManager;
+use App\Exceptions\CompanionException;
 use App\Exceptions\ServerRequestException;
 use App\Exceptions\UnauthorizedDeviceException;
 use App\Services\AgentDetector;
+use App\Services\CompanionVersion;
 use App\Services\ConfigStore;
 use App\Services\KeystoneClient;
 use LaravelZero\Framework\Commands\Command;
@@ -21,6 +24,7 @@ class StatusCommand extends Command
         KeystoneClient $client,
         AgentDetector $agentDetector,
         ServiceManager $serviceManager,
+        ReleaseSource $releaseSource,
     ): int {
         $config = $configStore->load();
         $serverUrl = $config?->server ?? $configStore->resolveServerUrl();
@@ -29,6 +33,7 @@ class StatusCommand extends Command
         $this->line('Paired: '.($config !== null ? 'Yes' : 'No'));
         $this->line("Config: {$configStore->path()}");
         $this->line('Service: '.$this->formatServiceStatus($serviceManager));
+        $this->line($this->formatUpdateStatus($releaseSource));
 
         if ($config !== null) {
             try {
@@ -66,6 +71,23 @@ class StatusCommand extends Command
         }
 
         return self::SUCCESS;
+    }
+
+    private function formatUpdateStatus(ReleaseSource $releaseSource): string
+    {
+        $installedVersion = CompanionVersion::current();
+
+        try {
+            $latestVersion = $releaseSource->latest()->version;
+        } catch (CompanionException) {
+            return 'Update: could not check for new releases';
+        }
+
+        if (! version_compare($latestVersion, $installedVersion, '>')) {
+            return "Update: up to date (v{$installedVersion})";
+        }
+
+        return "Update: v{$latestVersion} is available (installed v{$installedVersion}). Run `keystone-companion update`.";
     }
 
     private function formatServiceStatus(ServiceManager $serviceManager): string
