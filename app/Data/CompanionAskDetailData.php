@@ -6,6 +6,7 @@ readonly class CompanionAskDetailData
 {
     /**
      * @param  list<array{role: string, content: string}>  $history
+     * @param  list<string>  $planSteps
      */
     public function __construct(
         public int $id,
@@ -16,5 +17,7 @@ readonly class CompanionAskDetailData
         public array $history,
         public string $question,
         public ?int $previousAssistantMessageId = null,
+        public ?int $taskId = null,
+        public array $planSteps = [],
     ) {}
 }
