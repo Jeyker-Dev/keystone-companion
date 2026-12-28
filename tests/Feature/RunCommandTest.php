@@ -140,6 +140,43 @@ it('sends heartbeats with detected agents, completes Ping jobs, fails unknown jo
     Http::assertNotSent(fn (Request $request): bool => str_contains($request->url(), '/jobs/12/complete'));
 });
 
+it('rejects a retired run_brief_draft job as an unsupported type and keeps processing later jobs', function (): void {
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::response([
+            'heartbeat_interval' => 15,
+            'jobs' => [
+                ['id' => 20, 'type' => 'run_brief_draft', 'payload' => ['run_brief_id' => 5], 'status' => 'pending'],
+                ['id' => 21, 'type' => 'ping', 'payload' => ['device_id' => 1], 'status' => 'pending'],
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/20/claim' => Http::response([
+            'job' => ['id' => 20, 'type' => 'run_brief_draft', 'payload' => ['run_brief_id' => 5], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/20/fail' => Http::response([
+            'job' => ['id' => 20, 'type' => 'run_brief_draft', 'status' => 'failed'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/21/claim' => Http::response([
+            'job' => ['id' => 21, 'type' => 'ping', 'payload' => ['device_id' => 1], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/jobs/21/complete' => Http::response([
+            'job' => ['id' => 21, 'type' => 'ping', 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])
+        ->expectsOutputToContain('Rejected unsupported job type [run_brief_draft] for job #20.')
+        ->assertExitCode(0);
+
+    Http::assertSent(function (Request $request): bool {
+        return $request->url() === 'https://keystone.test/api/companion/jobs/20/fail'
+            && $request['reason'] === 'Unsupported job type'
+            && $request['error_code'] === 'unknown_job_type';
+    });
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/jobs/21/complete');
+    Http::assertNotSent(fn (Request $request): bool => str_contains($request->url(), '/run-briefs/'));
+});
+
 it('stops cleanly on 401 with the unpaired or revoked guidance message and exits non-zero', function (): void {
     Http::fake([
         'https://keystone.test/api/companion/heartbeat' => Http::response([
