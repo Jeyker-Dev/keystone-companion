@@ -16,7 +16,7 @@ class CriteriaEvidenceExtractor
     private const int MIN_TEST_NAME_LENGTH = 4;
 
     /**
-     * @return list<array{index: int, evidence: list<string>}>
+     * @return list<array{index: int, evidence: list<string>, declared_not_covered: bool}>
      */
     public function extract(string $agentText, ?string $diff): array
     {
@@ -38,6 +38,7 @@ class CriteriaEvidenceExtractor
             $result[] = [
                 'index' => $entry['index'],
                 'evidence' => $this->verifiedEvidence($entry['evidence'] ?? [], $changedPaths, $addedLines),
+                'declared_not_covered' => ($entry['covered'] ?? null) === false,
             ];
         }
 
