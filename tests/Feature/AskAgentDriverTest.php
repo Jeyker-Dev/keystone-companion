@@ -2099,3 +2099,55 @@ it('applies the selected Codex model and reasoning effort with set_config_option
     Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/asks/93/finish'
         && $request['status'] === 'completed');
 });
+
+it('sends the folder the Ask command runs in with each permission request', function (): void {
+    ($this->installAgy)('ask_permission');
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 321, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 283], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/321/claim' => Http::response([
+            'job' => ['id' => 321, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 283], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/283' => Http::response([
+            'ask' => [
+                'id' => 283,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Run tests?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/283/permissions' => Http::response([
+            'permission' => ['id' => 961, 'acp_request_id' => 'ask-perm-1', 'status' => 'pending'],
+        ], 201),
+        'https://keystone.test/api/companion/asks/283/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [
+                ['id' => 961, 'acp_request_id' => 'ask-perm-1', 'status' => 'allowed', 'chosen_option_id' => 'allow-cmd'],
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/283/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+            'cancel_requested' => false,
+        ], 201),
+        'https://keystone.test/api/companion/asks/283/finish' => Http::response([
+            'message' => ['id' => 283, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/asks/283/permissions'
+        && $request['folder'] === realpath($this->repoDir));
+});

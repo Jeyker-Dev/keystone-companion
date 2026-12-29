@@ -586,7 +586,7 @@ class ActiveAgentAsk
         $this->lastActivityAt = $now;
 
         try {
-            $this->client->reportAskPermission($serverUrl, $token, $this->messageId, $acpRequestId, $title, $kind, $options);
+            $this->client->reportAskPermission($serverUrl, $token, $this->messageId, $acpRequestId, $title, $kind, $options, $this->realRepoPath);
         } catch (ServerRequestException $exception) {
             if ($exception->isTransient()) {
                 $this->unreportedPermissions[$acpRequestId] = [
@@ -632,6 +632,7 @@ class ActiveAgentAsk
                     $entry['title'],
                     $entry['kind'],
                     $entry['options'],
+                    $this->realRepoPath,
                 );
                 $this->lastActivityAt = $now;
                 unset($this->unreportedPermissions[$acpRequestId]);
