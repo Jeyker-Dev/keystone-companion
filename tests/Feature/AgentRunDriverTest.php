@@ -276,6 +276,8 @@ it('creates an external worktree, sends initialize/new/set_mode/prompt, enters w
     Http::assertSent(function (Request $request): bool {
         return $request->url() === 'https://keystone.test/api/companion/runs/55/finish'
             && $request['status'] === 'cancelled'
+            && $request['contract_version'] === 2
+            && $request['criteria_evidence'] === []
             && $request['stop_reason'] === 'cancelled'
             && $request['diff_stat']['files'] === 1
             && $request['diff_stat']['insertions'] === 1

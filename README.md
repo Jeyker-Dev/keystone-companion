@@ -145,6 +145,10 @@ Each run checks out branch `keystone/run-<id>` in that isolated worktree, commit
 
 Any other job type or unsupported agent is rejected and reported as failed.
 
+### Run finish contract
+
+When an agent run ends, the companion posts `contract_version: 2` and `criteria_evidence` with the usual finish fields. `criteria_evidence` lists, per acceptance-criterion index, the evidence from the agent's final `keystone-criteria` JSON block that the run diff backs up: a changed file path or a test name added in the diff. Unverifiable self-reports are dropped. A server that does not know version 2 ignores the extra fields.
+
 ## Development
 
 ```sh

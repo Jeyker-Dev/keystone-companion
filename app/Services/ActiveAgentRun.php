@@ -31,9 +31,14 @@ class ActiveAgentRun
 
     public const string BUILD_MODE_SWITCH_FAILURE_REASON = AcpSessionLifecycle::REPLY_MODE_SWITCH_FAILURE_REASON;
 
+    /** Version 2 adds criteria_evidence to the finish payload. */
+    public const int FINISH_CONTRACT_VERSION = 2;
+
     private const string REPLY_BUILD_MODE_ID = 'build';
 
     private readonly AcpSessionLifecycle $lifecycle;
+
+    private readonly CriteriaEvidenceExtractor $criteriaEvidence;
 
     private int $nextSequence = 1;
 
@@ -73,6 +78,8 @@ class ActiveAgentRun
 
     private ?string $failureReason = null;
 
+    private string $agentText = '';
+
     public function __construct(
         public readonly int $runId,
         public readonly int $jobId,
@@ -90,6 +97,7 @@ class ActiveAgentRun
         private readonly ?string $acpBinaryPath = null,
         private readonly AgentKind $agentKind = AgentKind::Antigravity,
     ) {
+        $this->criteriaEvidence = new CriteriaEvidenceExtractor;
         $this->lifecycle = new AcpSessionLifecycle(
             acp: $acp,
             workingDirectory: $worktreeDir,
@@ -141,6 +149,7 @@ class ActiveAgentRun
                 && ($notification['method'] ?? null) === 'session/update'
                 && is_array($notification['params'] ?? null)
             ) {
+                $this->agentText .= (string) $this->eventMapper->extractMessageChunkText($notification['params']);
                 $mapped = $this->eventMapper->mapSessionUpdate($notification['params']);
 
                 if ($mapped !== null) {
@@ -390,6 +399,8 @@ class ActiveAgentRun
             'diff_stat' => $diffStat,
             'diff' => $diff,
             'failure_reason' => $this->failureReason,
+            'contract_version' => self::FINISH_CONTRACT_VERSION,
+            'criteria_evidence' => $this->criteriaEvidence->extract($this->agentText, $diff),
         ];
 
         try {
