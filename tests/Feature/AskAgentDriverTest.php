@@ -2151,3 +2151,58 @@ it('sends the folder the Ask command runs in with each permission request', func
     Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/asks/283/permissions'
         && $request['folder'] === realpath($this->repoDir));
 });
+
+it('sends the command text with each Ask permission request when the tool call carries it', function (): void {
+    ($this->installAgy)('ask_permission', [
+        'FAKE_ACP_PERMISSION_TITLE' => 'Run command',
+        'FAKE_ACP_PERMISSION_COMMAND' => 'cat .env',
+    ]);
+
+    Http::fake([
+        'https://keystone.test/api/companion/heartbeat' => Http::sequence()
+            ->push([
+                'heartbeat_interval' => 15,
+                'jobs' => [
+                    ['id' => 322, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 284], 'status' => 'pending'],
+                ],
+            ], 200)
+            ->whenEmpty(Http::response(['heartbeat_interval' => 15, 'jobs' => []], 200)),
+        'https://keystone.test/api/companion/jobs/322/claim' => Http::response([
+            'job' => ['id' => 322, 'type' => 'ask_agent', 'payload' => ['ai_message_id' => 284], 'status' => 'claimed'],
+        ], 200),
+        'https://keystone.test/api/companion/asks/284' => Http::response([
+            'ask' => [
+                'id' => 284,
+                'ai_conversation_id' => 12,
+                'project_id' => 7,
+                'status' => 'pending',
+                'project_context' => 'Context',
+                'history' => [],
+                'question' => 'Read the secrets?',
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/284/permissions' => Http::response([
+            'permission' => ['id' => 962, 'acp_request_id' => 'ask-perm-1', 'status' => 'pending'],
+        ], 201),
+        'https://keystone.test/api/companion/asks/284/permissions/decisions' => Http::response([
+            'cancel_requested' => false,
+            'decisions' => [
+                ['id' => 962, 'acp_request_id' => 'ask-perm-1', 'status' => 'allowed', 'chosen_option_id' => 'allow-cmd'],
+            ],
+        ], 200),
+        'https://keystone.test/api/companion/asks/284/chunks' => Http::response([
+            'appended' => 1,
+            'last_sequence' => 1,
+            'message_status' => 'pending',
+            'cancel_requested' => false,
+        ], 201),
+        'https://keystone.test/api/companion/asks/284/finish' => Http::response([
+            'message' => ['id' => 284, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->artisan('run', ['--max-cycles' => 1])->assertExitCode(0);
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://keystone.test/api/companion/asks/284/permissions'
+        && $request['command'] === 'cat .env');
+});

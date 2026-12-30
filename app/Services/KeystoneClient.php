@@ -563,6 +563,7 @@ class KeystoneClient
         string $kind,
         array $options,
         ?string $folder = null,
+        ?string $command = null,
     ): int {
         return $this->reportPermission(
             $serverUrl,
@@ -574,6 +575,7 @@ class KeystoneClient
             $kind,
             $options,
             $folder,
+            $command,
         );
     }
 
@@ -617,6 +619,7 @@ class KeystoneClient
         string $kind,
         array $options,
         ?string $folder = null,
+        ?string $command = null,
     ): int {
         $payload = [
             'acp_request_id' => $acpRequestId,
@@ -627,6 +630,10 @@ class KeystoneClient
 
         if ($folder !== null) {
             $payload['folder'] = $folder;
+        }
+
+        if ($command !== null) {
+            $payload['command'] = $command;
         }
 
         $response = $this->send(

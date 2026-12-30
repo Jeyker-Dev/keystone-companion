@@ -554,6 +554,10 @@ class ActiveAgentAsk
                 : 'Command approval');
         $title = mb_substr($rawTitle, 0, 500);
 
+        $command = is_string($rawInput['command'] ?? null) && trim($rawInput['command']) !== ''
+            ? mb_substr(trim($rawInput['command']), 0, 2000)
+            : null;
+
         $rawKind = is_string($toolCall['kind'] ?? null) && trim($toolCall['kind']) !== ''
             ? trim($toolCall['kind'])
             : 'execute';
@@ -586,7 +590,7 @@ class ActiveAgentAsk
         $this->lastActivityAt = $now;
 
         try {
-            $this->client->reportAskPermission($serverUrl, $token, $this->messageId, $acpRequestId, $title, $kind, $options, $this->realRepoPath);
+            $this->client->reportAskPermission($serverUrl, $token, $this->messageId, $acpRequestId, $title, $kind, $options, $this->realRepoPath, $command);
         } catch (ServerRequestException $exception) {
             if ($exception->isTransient()) {
                 $this->unreportedPermissions[$acpRequestId] = [
@@ -594,6 +598,7 @@ class ActiveAgentAsk
                     'title' => $title,
                     'kind' => $kind,
                     'options' => $options,
+                    'command' => $command,
                 ];
 
                 return;
@@ -633,6 +638,7 @@ class ActiveAgentAsk
                     $entry['kind'],
                     $entry['options'],
                     $this->realRepoPath,
+                    $entry['command'] ?? null,
                 );
                 $this->lastActivityAt = $now;
                 unset($this->unreportedPermissions[$acpRequestId]);

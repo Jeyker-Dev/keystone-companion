@@ -732,6 +732,7 @@ while (($line = $readLine()) !== false) {
             $pendingPermissionPromptId = $id;
             $permTitle = getenv('FAKE_ACP_PERMISSION_TITLE') ?: 'Run shell command';
             $permKind = getenv('FAKE_ACP_PERMISSION_KIND') ?: 'execute';
+            $permCommand = getenv('FAKE_ACP_PERMISSION_COMMAND');
             $send([
                 'jsonrpc' => '2.0',
                 'id' => 'ask-perm-1',
@@ -740,6 +741,7 @@ while (($line = $readLine()) !== false) {
                     'sessionId' => $sessionId,
                     'toolCall' => [
                         'title' => $permTitle,
+                        'rawInput' => $permCommand === false ? [] : ['command' => $permCommand],
                         'kind' => $permKind,
                     ],
                     'options' => [
